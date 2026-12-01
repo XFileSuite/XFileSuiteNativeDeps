@@ -200,6 +200,8 @@ jobs:
         run: native_deps/resvg/build-macos.sh > "$RUNNER_TEMP/native-build.log" 2>&1
       - name: Build Oxipng
         run: native_deps/oxipng/build-macos.sh > "$RUNNER_TEMP/native-build.log" 2>&1
+      - name: Build ONNX Runtime
+        run: native_deps/onnxruntime/build-macos.sh > "$RUNNER_TEMP/native-build.log" 2>&1
       - name: Create corresponding-source archives
         run: |
           version="$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "imagemagick", "version")')"
@@ -236,6 +238,14 @@ jobs:
             symbol_sha = `shasum -a 256 native_deps/oxipng/dist/oxipng-macos-universal.symbols.tar.gz`.split.first
             item["symbolsSha256"] = symbol_sha
             item["sourceRelease"] = "https://github.com/oxipng/oxipng/releases/tag/v#{item["version"]}"
+            item = data["components"]["onnxruntime"] ||= {
+              "version" => "1.23.2",
+              "releaseRevision" => 1,
+              "architecture" => "universal"
+            }
+            sha = `shasum -a 256 native_deps/onnxruntime/dist/onnxruntime-macos-universal.tar.gz`.split.first
+            item["bundleSha256"] = sha
+            item["sourceRelease"] = "https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/#{item["version"]}"
             data["components"].delete("ffmpeg")
             item = data["components"]["mediaRuntime"] ||= {
               "version" => "8.1.2-mpv-0.41.0",
@@ -286,6 +296,7 @@ jobs:
           ruby native_deps/publish-release-asset.rb macos imagemagick package native_deps/imagemagick/dist/imagemagick-macos-universal.tar.gz
           ruby native_deps/publish-release-asset.rb macos resvg package native_deps/resvg/dist/resvg-macos-universal
           ruby native_deps/publish-release-asset.rb macos oxipng package native_deps/oxipng/dist/oxipng-macos-universal.tar.gz
+          ruby native_deps/publish-release-asset.rb macos onnxruntime package native_deps/onnxruntime/dist/onnxruntime-macos-universal.tar.gz
           media_release="$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "mediaRuntime", "sourceRelease")')"
           media_archive="native_deps/media_runtime/dist/$media_release.tar.gz"
           test -f "$media_archive" || { echo "Missing macOS media runtime archive: $media_archive" >&2; exit 1; }
@@ -442,6 +453,9 @@ jobs:
       - name: Build Oxipng for Windows x64
         shell: pwsh
         run: native_deps/oxipng/build-windows.ps1 *> "$env:RUNNER_TEMP/native-build.log"
+      - name: Build ONNX Runtime for Windows x64
+        shell: pwsh
+        run: native_deps/onnxruntime/build-windows.ps1 *> "$env:RUNNER_TEMP/native-build.log"
       - name: Create Windows corresponding-source archives
         shell: pwsh
         run: |
@@ -472,6 +486,21 @@ jobs:
           $sha = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
           $item.bundleSha256 = $sha
           $item.sourceRelease = "https://github.com/oxipng/oxipng/releases/tag/v$($item.version)"
+          if (-not $data.components.PSObject.Properties['onnxruntime']) {
+            $ortObj = [PSCustomObject]@{
+              version = '1.23.2'
+              releaseRevision = 1
+              architecture = 'x64'
+              bundleSha256 = ''
+              sourceRelease = ''
+            }
+            $data.components | Add-Member -NotePropertyName 'onnxruntime' -NotePropertyValue $ortObj
+          }
+          $item = $data.components.onnxruntime
+          $archive = "native_deps/onnxruntime/dist-windows/onnxruntime-$($item.version)-windows-x64.zip"
+          $sha = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+          $item.bundleSha256 = $sha
+          $item.sourceRelease = "https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/$($item.version)"
           $data | ConvertTo-Json -Depth 8 | Set-Content $path
           Get-Content $path -Raw | ConvertFrom-Json | Out-Null
       - name: Publish Windows source, notices and build records on GitHub
@@ -506,6 +535,8 @@ jobs:
           ruby native_deps/publish-release-asset.rb windows mediaRuntime package $archive.FullName
           if ($LASTEXITCODE -ne 0) { throw "Unable to publish the Windows runtime package" }
           ruby native_deps/publish-release-asset.rb windows oxipng package "native_deps/oxipng/dist-windows/oxipng-$($manifest.components.oxipng.version)-windows-x64.zip"
+          if ($LASTEXITCODE -ne 0) { throw "Unable to publish the Windows runtime package" }
+          ruby native_deps/publish-release-asset.rb windows onnxruntime package "native_deps/onnxruntime/dist-windows/onnxruntime-$($manifest.components.onnxruntime.version)-windows-x64.zip"
           if ($LASTEXITCODE -ne 0) { throw "Unable to publish the Windows runtime package" }
       - name: Generate Windows SBOM
         shell: pwsh
