@@ -1,0 +1,712 @@
+name: Publish Native Dependencies
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Check a native build or publish it to the private packages repository
+        type: choice
+        options: [build-only, publish]
+        default: build-only
+      component:
+        description: Component to rebuild
+        type: choice
+        options: [all, media-runtime, imagemagick, resvg, oxipng]
+        default: all
+      platform:
+        description: Platform to rebuild and publish
+        type: choice
+        options: [all, macos, windows, ios]
+        default: all
+
+concurrency:
+  group: native-deps-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate-inputs:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      source-sha: ${{ steps.source.outputs.sha }}
+      release-batch: ${{ steps.source.outputs.batch }}
+    steps:
+      - name: Validate publication selection
+        env:
+          COMPONENT: ${{ inputs.component }}
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          if [ "$PLATFORM" = ios ] && [ "$COMPONENT" != all ]; then
+            echo '::error::iOS is delivered as one complete bundle; select component=all.'
+            exit 1
+          fi
+
+      - name: Resolve the private build revision
+        id: source
+        env:
+          GH_TOKEN: ${{ secrets.FILEPEEK_REPO_TOKEN }}
+        run: |
+          sha="$(gh api repos/XFileSuite/XFileSuiteNativeDepsPackages/git/ref/heads/main --jq .object.sha)"
+          [[ "$sha" =~ ^[a-f0-9]{40}$ ]]
+          printf 'sha=%s\nbatch=%s\n' "$sha" "$(TZ=Asia/Shanghai date +%Y%m%d-%H%M%S)" >> "$GITHUB_OUTPUT"
+
+  publish-ios:
+    needs: validate-inputs
+    if: ${{ always() && needs.validate-inputs.result == 'success' && github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'ios') && inputs.component == 'all' }}
+    runs-on: macos-15
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    env:
+      NATIVE_DEPS_RELEASE_BATCH: ${{ needs.validate-inputs.outputs.release-batch }}
+      NATIVE_DEPS_PACKAGES_WRITE_TOKEN: ${{ inputs.mode == 'publish' && secrets.XFILESUITE_SOURCE_WRITE_TOKEN || '' }}
+      GH_TOKEN: ${{ inputs.mode == 'publish' && secrets.XFILESUITE_SOURCE_WRITE_TOKEN || '' }}
+    steps:
+      - name: Validate publication scope and credentials
+        if: ${{ inputs.mode == 'publish' }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          test -n "$GH_TOKEN"
+          test -n "$NATIVE_DEPS_PACKAGES_WRITE_TOKEN"
+      - uses: actions/checkout@v4
+        with:
+          repository: XFileSuite/XFileSuiteNativeDepsPackages
+          ref: ${{ needs.validate-inputs.outputs.source-sha }}
+          fetch-depth: ${{ inputs.mode == 'publish' && '0' || '1' }}
+          persist-credentials: ${{ inputs.mode == 'publish' }}
+          token: ${{ inputs.mode == 'publish' && secrets.XFILESUITE_SOURCE_WRITE_TOKEN || secrets.FILEPEEK_REPO_TOKEN }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.98.1'
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - name: Install build tools
+        run: |
+          brew install autoconf automake libtool cmake ninja pkg-config
+          python3 -m venv "$RUNNER_TEMP/ios-build-tools"
+          "$RUNNER_TEMP/ios-build-tools/bin/pip" install 'meson==1.11.2'
+          echo "$RUNNER_TEMP/ios-build-tools/bin" >> "$GITHUB_PATH"
+      - name: Check build guardrails
+        run: python3 -m unittest discover -s native_deps/ios/tests -p 'test_*.py'
+      - name: Build device and simulator libraries
+        run: |
+          set -o pipefail
+          python3 native_deps/ios/build.py > "$RUNNER_TEMP/native-build.log" 2>&1
+      - name: Package corresponding source
+        run: |
+          set -o pipefail
+          python3 native_deps/ios/package-source.py > "$RUNNER_TEMP/native-build.log" 2>&1
+      - name: Prepare iOS release manifest and SBOM
+        run: python3 native_deps/ios/release-metadata.py
+      - name: Publish iOS source and runtime
+        if: ${{ inputs.mode == 'publish' }}
+        run: |
+          release="$(python3 -c 'import json; print(json.load(open("native_deps/manifests/ios.json"))["components"]["iosRuntime"]["sourceRelease"])')"
+          if ! gh release view "$release" --repo XFileSuite/XFileSuite >/dev/null 2>&1; then
+            gh release create "$release" --repo XFileSuite/XFileSuite --title "$release" --notes 'Corresponding iOS native dependency source, licenses, build records and checksums.'
+          fi
+          gh release upload "$release" native_deps/ios/dist/xfilesuite-ios-source.tar.gz* native_deps/sbom-ios.json --repo XFileSuite/XFileSuite --clobber
+          ruby native_deps/publish-release-asset.rb ios iosRuntime package native_deps/ios/dist/xfilesuite-ios.tar.gz
+          ruby native_deps/publish-release-asset.rb ios - metadata native_deps/sbom-ios.json
+      - name: Publish iOS manifests
+        if: ${{ inputs.mode == 'publish' }}
+        run: |
+          # Retry manifest-only pushes when desktop publication updates main concurrently.
+          push_manifest() {
+            for attempt in 1 2 3; do
+              if git -C "$1" push origin HEAD:main; then return 0; fi
+              if [ "$attempt" = 3 ]; then return 1; fi
+              git -C "$1" fetch origin main || return 1
+              git -C "$1" rebase origin/main || return 1
+            done
+          }
+          git config user.name xfilesuite-release-bot
+          git config user.email release-bot@xfilesuite.com
+          git add native_deps/manifests/ios.json native_deps/sbom-ios.json
+          if ! git diff --cached --quiet; then
+            git commit -m 'chore: publish iOS native dependency manifest and SBOM'
+            push_manifest .
+          fi
+          # Match desktop publication: mirror the locked inputs into App Source.
+          source_repo="$RUNNER_TEMP/ios-source-manifest"
+          git clone "https://x-access-token:${GH_TOKEN}@github.com/XFileSuite/XFileSuiteSource.git" "$source_repo" --depth 1
+          mkdir -p "$source_repo/native_deps/manifests" "$source_repo/native_deps/sbom"
+          cp native_deps/manifests/ios.json "$source_repo/native_deps/manifests/ios.json"
+          cp native_deps/sbom-ios.json "$source_repo/native_deps/sbom/sbom-ios.json"
+          git -C "$source_repo" config user.name xfilesuite-release-bot
+          git -C "$source_repo" config user.email release-bot@xfilesuite.com
+          git -C "$source_repo" add native_deps/manifests/ios.json native_deps/sbom/sbom-ios.json
+          if ! git -C "$source_repo" diff --cached --quiet; then
+            git -C "$source_repo" commit -m 'chore: publish iOS native dependency manifest and SBOM'
+            push_manifest "$source_repo"
+          fi
+          gh repo clone XFileSuite/XFileSuite "$RUNNER_TEMP/ios-public-manifest" -- --depth 1
+          public="$RUNNER_TEMP/ios-public-manifest"
+          git -C "$public" remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/XFileSuite/XFileSuite.git"
+          mkdir -p "$public/native-deps"
+          ruby native_deps/public-manifest.rb native_deps/manifests/ios.json "$public/native-deps/ios.json"
+          cp native_deps/sbom-ios.json "$public/native-deps/sbom-ios.json"
+          git -C "$public" config user.name xfilesuite-release-bot
+          git -C "$public" config user.email release-bot@xfilesuite.com
+          git -C "$public" add native-deps/ios.json native-deps/sbom-ios.json
+          if ! git -C "$public" diff --cached --quiet; then
+            git -C "$public" commit -m 'chore: publish iOS native dependency manifest and SBOM'
+            push_manifest "$public"
+          fi
+
+
+      - name: Save failed build log to the private packages repository
+        if: ${{ failure() && inputs.mode == 'publish' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.XFILESUITE_SOURCE_WRITE_TOKEN }}
+        run: |
+          log="$RUNNER_TEMP/native-build.log"
+          if [[ -s "$log" ]]; then
+            tag="build-log-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}"
+            gh release create "$tag" "$log" \
+              --repo XFileSuite/XFileSuiteNativeDepsPackages \
+              --draft --title "$tag" --notes "Build diagnostics for Actions run $GITHUB_RUN_ID."
+          fi
+
+  publish-macos:
+    needs: validate-inputs
+    if: ${{ always() && needs.validate-inputs.result == 'success' && github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'macos') }}
+    runs-on: macos-15
+    permissions:
+      contents: read
+    env:
+      NATIVE_DEPS_RELEASE_BATCH: ${{ needs.validate-inputs.outputs.release-batch }}
+      NATIVE_DEPS_PACKAGES_WRITE_TOKEN: ${{ inputs.mode == 'publish' && secrets.XFILESUITE_SOURCE_WRITE_TOKEN || '' }}
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_WRITE_TOKEN: ${{ inputs.mode == 'publish' && secrets.XFILESUITE_SOURCE_WRITE_TOKEN || '' }}
+      COMPONENT: ${{ inputs.component }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: XFileSuite/XFileSuiteNativeDepsPackages
+          ref: ${{ needs.validate-inputs.outputs.source-sha }}
+          fetch-depth: ${{ inputs.mode == 'publish' && '0' || '1' }}
+          persist-credentials: ${{ inputs.mode == 'publish' }}
+          token: ${{ inputs.mode == 'publish' && secrets.XFILESUITE_SOURCE_WRITE_TOKEN || secrets.FILEPEEK_REPO_TOKEN }}
+      - name: Require the canonical source branch
+        run: test "$GITHUB_REF" = "refs/heads/main"
+      - name: Set up Rust for resvg / oxipng FFI
+        if: ${{ inputs.component == 'all' || inputs.component == 'resvg' || inputs.component == 'oxipng' }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Set up Go for the media runtime
+        if: ${{ inputs.component == 'all' || inputs.component == 'media-runtime' }}
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - name: Validate release credentials
+        if: ${{ inputs.mode == 'publish' }}
+        run: |
+          test -n "$SOURCE_WRITE_TOKEN"
+          test -n "$NATIVE_DEPS_PACKAGES_WRITE_TOKEN"
+      - name: Install native build tools
+        if: ${{ inputs.component == 'all' || inputs.component == 'media-runtime' || inputs.component == 'imagemagick' }}
+        run: |
+          brew install autoconf automake libtool cmake ninja nasm pkg-config
+          if [ "$COMPONENT" = imagemagick ]; then exit 0; fi
+          python3 -m venv "$RUNNER_TEMP/media-build-tools"
+          "$RUNNER_TEMP/media-build-tools/bin/pip" install "meson==1.3.2"
+          echo "$RUNNER_TEMP/media-build-tools/bin" >> "$GITHUB_PATH"
+      - name: Install Rosetta for universal ImageMagick
+        if: ${{ inputs.component == 'all' || inputs.component == 'imagemagick' }}
+        run: |
+          if [ "$(uname -m)" = arm64 ] && ! arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
+            sudo /usr/sbin/softwareupdate --install-rosetta --agree-to-license
+          fi
+          arch -x86_64 /usr/bin/true
+      - name: Build shared media runtime when selected
+        if: ${{ inputs.component == 'all' || inputs.component == 'media-runtime' }}
+        run: native_deps/media_runtime/build-macos.sh > "$RUNNER_TEMP/native-build.log" 2>&1
+      - name: Build ImageMagick when selected
+        if: ${{ inputs.component == 'all' || inputs.component == 'imagemagick' }}
+        run: |
+          set -o pipefail
+          native_deps/imagemagick/build-macos.sh > "$RUNNER_TEMP/native-build.log" 2>&1
+      - name: Build resvg when selected
+        if: ${{ inputs.component == 'all' || inputs.component == 'resvg' }}
+        run: native_deps/resvg/build-macos.sh > "$RUNNER_TEMP/native-build.log" 2>&1
+      - name: Build Oxipng when selected
+        if: ${{ inputs.component == 'all' || inputs.component == 'oxipng' }}
+        run: native_deps/oxipng/build-macos.sh > "$RUNNER_TEMP/native-build.log" 2>&1
+      - name: Create corresponding-source archives
+        run: |
+          if [ "$COMPONENT" = all ] || [ "$COMPONENT" = imagemagick ]; then
+            version="$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "imagemagick", "version")')"
+            revision="$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "imagemagick", "releaseRevision")')"
+            RELEASE_ID="imagemagick-macos-${version}-xfilesuite.${revision}" native_deps/imagemagick/package-source.sh > "$RUNNER_TEMP/native-build.log" 2>&1
+          fi
+          if [ "$COMPONENT" = all ] || [ "$COMPONENT" = resvg ]; then
+            version="$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "resvg", "version")')"
+            revision="$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "resvg", "releaseRevision")')"
+            RELEASE_ID="resvg-macos-${version}-xfilesuite.${revision}" native_deps/resvg/package-source.sh > "$RUNNER_TEMP/native-build.log" 2>&1
+          fi
+          if [ "$COMPONENT" = all ] || [ "$COMPONENT" = media-runtime ]; then
+            native_deps/media_runtime/package-source.sh > "$RUNNER_TEMP/native-build.log" 2>&1
+          fi
+      - name: Update manifest with final binary hashes
+        run: |
+          # The quoted program is Ruby; backticks execute inside Ruby.
+          # shellcheck disable=SC2016
+          ruby -rjson -e '
+            path = "native_deps/manifests/macos.json"
+            data = JSON.parse(File.read(path))
+            component = ENV.fetch("COMPONENT")
+            if ["all", "imagemagick"].include?(component)
+              item = data["components"]["imagemagick"]
+              item["architecture"] = "universal"
+              item.delete("binarySha256")
+              sha = `shasum -a 256 native_deps/imagemagick/dist/imagemagick-macos-universal.tar.gz`.split.first
+              item["bundleSha256"] = sha
+              symbol_sha = `shasum -a 256 native_deps/imagemagick/dist/imagemagick-macos-universal.symbols.tar.gz`.split.first
+              item["symbolsSha256"] = symbol_sha
+              item["sourceRelease"] = "imagemagick-macos-#{item["version"]}-xfilesuite.#{item.fetch("releaseRevision")}"
+            end
+            if ["all", "resvg"].include?(component)
+              item = data["components"]["resvg"]
+              sha = `shasum -a 256 native_deps/resvg/dist/resvg-macos-universal`.split.first
+              item["binarySha256"] = sha
+              symbol_sha = `shasum -a 256 native_deps/resvg/dist/resvg-macos-universal.symbols.tar.gz`.split.first
+              item["symbolsSha256"] = symbol_sha
+              item["sourceRelease"] = "resvg-macos-#{item["version"]}-xfilesuite.#{item.fetch("releaseRevision")}"
+            end
+            if ["all", "oxipng"].include?(component)
+              item = data["components"]["oxipng"]
+              sha = `shasum -a 256 native_deps/oxipng/dist/oxipng-macos-universal.tar.gz`.split.first
+              item["bundleSha256"] = sha
+              symbol_sha = `shasum -a 256 native_deps/oxipng/dist/oxipng-macos-universal.symbols.tar.gz`.split.first
+              item["symbolsSha256"] = symbol_sha
+              item["sourceRelease"] = "https://github.com/oxipng/oxipng/releases/tag/v#{item["version"]}"
+            end
+            if ["all", "media-runtime"].include?(component)
+              data["components"].delete("ffmpeg")
+              item = data["components"]["mediaRuntime"] ||= {
+                "version" => "8.1.2-mpv-0.41.0",
+                "releaseRevision" => 1,
+                "architecture" => "universal"
+              }
+              release_id = "media-runtime-macos-#{item["version"]}-xfilesuite.#{item.fetch("releaseRevision")}"
+              archive = "native_deps/media_runtime/dist/#{release_id}.tar.gz"
+              abort "Missing macOS media runtime archive: #{archive}" unless File.file?(archive)
+              sha = `shasum -a 256 #{archive}`.split.first
+              item["bundleSha256"] = sha
+              symbol_archive = "native_deps/media_runtime/dist/#{release_id}.symbols.tar.gz"
+              abort "Missing macOS media symbols archive: #{symbol_archive}" unless File.file?(symbol_archive)
+              symbol_sha = `shasum -a 256 #{symbol_archive}`.split.first
+              abort "macOS media runtime archive resolved to symbols archive" if sha == symbol_sha
+              item["symbolsSha256"] = symbol_sha
+              item["sourceRelease"] = "media-runtime-macos-#{item["version"]}-xfilesuite.#{item.fetch("releaseRevision")}"
+            end
+            File.write(path, JSON.pretty_generate(data) + "\n")
+          '
+      - name: Generate macOS SBOM
+        run: ruby native_deps/generate-sbom.rb native_deps/manifests/macos.json native_deps/sbom-macos.json
+      - name: Publish corresponding source on GitHub
+        if: ${{ inputs.mode == 'publish' }}
+        run: |
+          release_repo="XFileSuite/XFileSuite"
+          publish() {
+            release="$1"; archive="$2"
+            GH_TOKEN="$SOURCE_WRITE_TOKEN" gh release view "$release" --repo "$release_repo" >/dev/null 2>&1 || \
+              GH_TOKEN="$SOURCE_WRITE_TOKEN" gh release create "$release" --repo "$release_repo" --title "$release" --notes "Corresponding source, notices, build information, and checksums for XFileSuite macOS native dependencies."
+            GH_TOKEN="$SOURCE_WRITE_TOKEN" gh release upload "$release" "$archive" "$archive.sha256" --repo "$release_repo" --clobber
+          }
+          if [ "$COMPONENT" = all ] || [ "$COMPONENT" = imagemagick ]; then
+            archive="$(find native_deps/imagemagick/dist -name 'xfilesuite-*-source.tar.gz' -maxdepth 1 -print -quit)"
+            publish "$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "imagemagick", "sourceRelease")')" "$archive"
+          fi
+          if [ "$COMPONENT" = all ] || [ "$COMPONENT" = resvg ]; then
+            archive="$(find native_deps/resvg/dist -maxdepth 1 -name 'xfilesuite-*-source.tar.gz' -print -quit)"
+            publish "$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "resvg", "sourceRelease")')" "$archive"
+          fi
+          if [ "$COMPONENT" = all ] || [ "$COMPONENT" = media-runtime ]; then
+            archive="$(find native_deps/media_runtime/dist -name 'xfilesuite-*-source.tar.gz' -maxdepth 1 -print -quit)"
+            publish "$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "mediaRuntime", "sourceRelease")')" "$archive"
+          fi
+      - name: Publish private macOS symbol archives on GitHub
+        if: ${{ inputs.mode == 'publish' }}
+        run: |
+          publish_symbols() {
+            ruby native_deps/publish-release-asset.rb macos "$1" symbols "$2"
+          }
+          if [ "$COMPONENT" = all ] || [ "$COMPONENT" = imagemagick ]; then
+            publish_symbols imagemagick native_deps/imagemagick/dist/imagemagick-macos-universal.symbols.tar.gz
+          fi
+          if [ "$COMPONENT" = all ] || [ "$COMPONENT" = resvg ]; then
+            publish_symbols resvg native_deps/resvg/dist/resvg-macos-universal.symbols.tar.gz
+          fi
+          if [ "$COMPONENT" = all ] || [ "$COMPONENT" = oxipng ]; then
+            publish_symbols oxipng native_deps/oxipng/dist/oxipng-macos-universal.symbols.tar.gz
+          fi
+          if [ "$COMPONENT" = all ] || [ "$COMPONENT" = media-runtime ]; then
+            publish_symbols mediaRuntime "$(find native_deps/media_runtime/dist -name 'media-runtime-*.symbols.tar.gz' -maxdepth 1 -print -quit)"
+          fi
+      - name: Publish selected private macOS runtime packages
+        if: ${{ inputs.mode == 'publish' }}
+        run: |
+          if [ "$COMPONENT" = all ] || [ "$COMPONENT" = imagemagick ]; then
+            ruby native_deps/publish-release-asset.rb macos imagemagick package native_deps/imagemagick/dist/imagemagick-macos-universal.tar.gz
+          fi
+          if [ "$COMPONENT" = all ] || [ "$COMPONENT" = resvg ]; then
+            ruby native_deps/publish-release-asset.rb macos resvg package native_deps/resvg/dist/resvg-macos-universal
+          fi
+          if [ "$COMPONENT" = all ] || [ "$COMPONENT" = oxipng ]; then
+            ruby native_deps/publish-release-asset.rb macos oxipng package native_deps/oxipng/dist/oxipng-macos-universal.tar.gz
+          fi
+          if [ "$COMPONENT" = all ] || [ "$COMPONENT" = media-runtime ]; then
+            media_release="$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "mediaRuntime", "sourceRelease")')"
+            media_archive="native_deps/media_runtime/dist/$media_release.tar.gz"
+            test -f "$media_archive" || { echo "Missing macOS media runtime archive: $media_archive" >&2; exit 1; }
+            media_sha="$(shasum -a 256 "$media_archive" | awk '{print $1}')"
+            expected_media_sha="$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "mediaRuntime", "bundleSha256")')"
+            test "$media_sha" = "$expected_media_sha" || { echo "macOS media runtime archive SHA-256 mismatch" >&2; exit 1; }
+            ruby native_deps/publish-release-asset.rb macos mediaRuntime package "$media_archive"
+          fi
+      - name: Publish macOS SBOM
+        if: ${{ inputs.mode == 'publish' }}
+        run: ruby native_deps/publish-release-asset.rb macos - metadata native_deps/sbom-macos.json
+      - name: Commit the private package manifest
+        if: ${{ inputs.mode == 'publish' }}
+        run: |
+          git config user.name "xfilesuite-release-bot"
+          git config user.email "release-bot@xfilesuite.com"
+          git add native_deps/manifests/macos.json native_deps/sbom-macos.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: publish macOS native dependency manifest and SBOM"
+            # macOS and Windows publish jobs update different manifest files
+            # concurrently. Rebase our manifest-only commit if the sibling
+            # job reached main first, then retry the push.
+            for attempt in 1 2 3; do
+              if git push origin HEAD:main; then
+                break
+              fi
+              if [ "$attempt" = 3 ]; then
+                echo "Unable to publish the macOS manifest after retries" >&2
+                exit 1
+              fi
+              git fetch origin main
+              git rebase origin/main
+            done
+          fi
+      - name: Mirror manifest to the private App source repository
+        if: ${{ inputs.mode == 'publish' }}
+        run: |
+          git clone "https://x-access-token:${SOURCE_WRITE_TOKEN}@github.com/XFileSuite/XFileSuiteSource.git" "$RUNNER_TEMP/XFileSuiteSource" --depth 1
+          cp native_deps/manifests/macos.json "$RUNNER_TEMP/XFileSuiteSource/native_deps/manifests/macos.json"
+          mkdir -p "$RUNNER_TEMP/XFileSuiteSource/native_deps/sbom"
+          cp native_deps/sbom-macos.json "$RUNNER_TEMP/XFileSuiteSource/native_deps/sbom/sbom-macos.json"
+          git -C "$RUNNER_TEMP/XFileSuiteSource" config user.name "xfilesuite-release-bot"
+          git -C "$RUNNER_TEMP/XFileSuiteSource" config user.email "release-bot@xfilesuite.com"
+          git -C "$RUNNER_TEMP/XFileSuiteSource" add native_deps/manifests/macos.json native_deps/sbom/sbom-macos.json
+          if ! git -C "$RUNNER_TEMP/XFileSuiteSource" diff --cached --quiet; then
+            git -C "$RUNNER_TEMP/XFileSuiteSource" commit -m "chore: publish macOS native dependency manifest and SBOM"
+            for attempt in 1 2 3; do
+              if git -C "$RUNNER_TEMP/XFileSuiteSource" push origin HEAD:main; then break; fi
+              if [ "$attempt" = 3 ]; then exit 1; fi
+              git -C "$RUNNER_TEMP/XFileSuiteSource" fetch origin main
+              git -C "$RUNNER_TEMP/XFileSuiteSource" rebase origin/main
+            done
+          fi
+      - name: Publish current manifest to the public repository
+        if: ${{ inputs.mode == 'publish' }}
+        run: |
+          gh repo clone XFileSuite/XFileSuite "$RUNNER_TEMP/XFileSuite" -- --depth 1
+          git -C "$RUNNER_TEMP/XFileSuite" remote set-url origin "https://x-access-token:${SOURCE_WRITE_TOKEN}@github.com/XFileSuite/XFileSuite.git"
+          mkdir -p "$RUNNER_TEMP/XFileSuite/native-deps"
+          ruby native_deps/public-manifest.rb native_deps/manifests/macos.json "$RUNNER_TEMP/XFileSuite/native-deps/macos.json"
+          cp native_deps/sbom-macos.json "$RUNNER_TEMP/XFileSuite/native-deps/sbom-macos.json"
+          git -C "$RUNNER_TEMP/XFileSuite" config user.name "xfilesuite-release-bot"
+          git -C "$RUNNER_TEMP/XFileSuite" config user.email "release-bot@xfilesuite.com"
+          git -C "$RUNNER_TEMP/XFileSuite" add native-deps/macos.json native-deps/sbom-macos.json
+          if ! git -C "$RUNNER_TEMP/XFileSuite" diff --cached --quiet; then
+            git -C "$RUNNER_TEMP/XFileSuite" commit -m "chore: publish macOS native dependency manifest and SBOM"
+            for attempt in 1 2 3; do
+              if git -C "$RUNNER_TEMP/XFileSuite" push origin HEAD:main; then break; fi
+              if [ "$attempt" = 3 ]; then exit 1; fi
+              git -C "$RUNNER_TEMP/XFileSuite" fetch origin main
+              git -C "$RUNNER_TEMP/XFileSuite" rebase origin/main
+            done
+          fi
+      - name: Save failed build log to the private packages repository
+        if: ${{ failure() && inputs.mode == 'publish' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.XFILESUITE_SOURCE_WRITE_TOKEN }}
+        run: |
+          log="$RUNNER_TEMP/native-build.log"
+          if [[ -s "$log" ]]; then
+            tag="build-log-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}"
+            gh release create "$tag" "$log" \
+              --repo XFileSuite/XFileSuiteNativeDepsPackages \
+              --draft --title "$tag" --notes "Build diagnostics for Actions run $GITHUB_RUN_ID."
+          fi
+
+  publish-windows:
+    needs: validate-inputs
+    # Windows artifacts are continuously prepared, but this workflow never
+    # creates a Windows App installer or a public Windows App release.
+    if: ${{ always() && needs.validate-inputs.result == 'success' && github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'windows') && inputs.component != 'resvg' }}
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    env:
+      NATIVE_DEPS_RELEASE_BATCH: ${{ needs.validate-inputs.outputs.release-batch }}
+      NATIVE_DEPS_PACKAGES_WRITE_TOKEN: ${{ inputs.mode == 'publish' && secrets.XFILESUITE_SOURCE_WRITE_TOKEN || '' }}
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_WRITE_TOKEN: ${{ inputs.mode == 'publish' && secrets.XFILESUITE_SOURCE_WRITE_TOKEN || '' }}
+      COMPONENT: ${{ inputs.component }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: XFileSuite/XFileSuiteNativeDepsPackages
+          ref: ${{ needs.validate-inputs.outputs.source-sha }}
+          fetch-depth: ${{ inputs.mode == 'publish' && '0' || '1' }}
+          persist-credentials: ${{ inputs.mode == 'publish' }}
+          token: ${{ inputs.mode == 'publish' && secrets.XFILESUITE_SOURCE_WRITE_TOKEN || secrets.FILEPEEK_REPO_TOKEN }}
+      - name: Require the canonical source branch
+        shell: pwsh
+        run: if ($env:GITHUB_REF -ne 'refs/heads/main') { throw 'Run from main only.' }
+      - name: Validate release credentials
+        if: ${{ inputs.mode == 'publish' }}
+        shell: pwsh
+        run: |
+          if (-not $env:SOURCE_WRITE_TOKEN -or -not $env:NATIVE_DEPS_PACKAGES_WRITE_TOKEN) {
+            throw 'Source and packages publication credentials are required.'
+          }
+      - name: Resolve Windows dependency versions from the manifest
+        shell: pwsh
+        run: |
+          $manifest = Get-Content native_deps/manifests/windows.json -Raw | ConvertFrom-Json
+          $ffmpegVersion = $manifest.components.mediaRuntime.version -replace '-mpv-.*$', ''
+          "FFMPEG_VERSION=$ffmpegVersion" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "IMAGEMAGICK_VERSION=$($manifest.components.imagemagick.version)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Set up MSYS2 toolchain for LGPL FFmpeg and libmpv
+        if: ${{ inputs.component == 'all' || inputs.component == 'media-runtime' || inputs.component == 'imagemagick' }}
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          path-type: inherit
+          update: true
+          install: >-
+            make git patch mingw-w64-x86_64-binutils mingw-w64-x86_64-gcc mingw-w64-x86_64-nasm
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ccache
+            mingw-w64-x86_64-pkgconf mingw-w64-x86_64-meson mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-lame mingw-w64-x86_64-libogg mingw-w64-x86_64-libvorbis
+            mingw-w64-x86_64-libvpx mingw-w64-x86_64-libwebp mingw-w64-x86_64-opus
+            mingw-w64-x86_64-dav1d mingw-w64-x86_64-libass mingw-w64-x86_64-freetype mingw-w64-x86_64-fontconfig
+            mingw-w64-x86_64-fribidi mingw-w64-x86_64-harfbuzz mingw-w64-x86_64-libxml2
+            mingw-w64-x86_64-lcms2 mingw-w64-x86_64-expat
+            mingw-w64-x86_64-iconv p7zip mingw-w64-x86_64-python
+            autoconf automake libtool
+            mingw-w64-x86_64-zlib mingw-w64-x86_64-bzip2 zip unzip
+      - name: Build shared media runtime for Windows x64
+        if: ${{ inputs.component == 'all' || inputs.component == 'media-runtime' }}
+        shell: msys2 {0}
+        env:
+          GH_TOKEN: ${{ secrets.FILEPEEK_REPO_TOKEN }}
+          CCACHE_DIR: ${{ github.workspace }}/.cache/ccache/windows
+        run: |
+          set -o pipefail
+          native_deps/media_runtime/build-windows.sh > "$RUNNER_TEMP/native-build.log" 2>&1
+
+      - name: Build the complete ImageMagick Windows runtime with LibRaw
+        if: ${{ inputs.component == 'all' || inputs.component == 'imagemagick' }}
+        shell: msys2 {0}
+        run: native_deps/imagemagick/build-windows.sh > "$RUNNER_TEMP/native-build.log" 2>&1
+      - name: Set up Rust for Oxipng FFI (Windows)
+        if: ${{ inputs.component == 'all' || inputs.component == 'oxipng' }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Build Oxipng for Windows x64
+        if: ${{ inputs.component == 'all' || inputs.component == 'oxipng' }}
+        shell: pwsh
+        run: native_deps/oxipng/build-windows.ps1 *> "$env:RUNNER_TEMP/native-build.log"
+      - name: Create Windows corresponding-source archives
+        shell: pwsh
+        run: |
+          $manifest = Get-Content native_deps/manifests/windows.json -Raw | ConvertFrom-Json
+          if ($env:COMPONENT -in @('all', 'imagemagick')) {
+            $env:PLATFORM = 'windows'
+            $env:RELEASE_ID = "imagemagick-windows-$($manifest.components.imagemagick.version)-xfilesuite.$($manifest.components.imagemagick.releaseRevision)"
+            $env:OUT_DIR = 'native_deps/imagemagick/dist-windows'
+            $env:IMAGEMAGICK_BUILT_SOURCES_DIR = 'native_deps/imagemagick/work-windows/sources'
+            bash native_deps/imagemagick/package-source.sh *> "$env:RUNNER_TEMP/native-build.log"
+            if ($LASTEXITCODE -ne 0) { throw 'Unable to create the Windows ImageMagick corresponding-source archive' }
+          }
+          if ($env:COMPONENT -in @('all', 'media-runtime')) {
+            bash native_deps/media_runtime/package-windows-source.sh *> "$env:RUNNER_TEMP/native-build.log"
+          }
+      - name: Update the Windows manifest with final hashes
+        shell: pwsh
+        run: |
+          $path = 'native_deps/manifests/windows.json'
+          $data = Get-Content $path -Raw | ConvertFrom-Json
+          if ($env:COMPONENT -in @('all', 'imagemagick')) {
+            $item = $data.components.imagemagick
+            $sha = (Get-FileHash -Algorithm SHA256 "native_deps/imagemagick/dist-windows/imagemagick-$($item.version)-windows-x64.zip").Hash.ToLowerInvariant()
+            $item.bundleSha256 = $sha
+            $item.sourceRelease = "imagemagick-windows-$($item.version)-xfilesuite.$($item.releaseRevision)"
+          }
+          if ($env:COMPONENT -in @('all', 'media-runtime')) {
+            $item = $data.components.mediaRuntime
+            $archive = Get-ChildItem "native_deps/media_runtime/dist/media-runtime-windows-*.tar.gz" | Select-Object -First 1
+            $sha = (Get-FileHash -Algorithm SHA256 $archive.FullName).Hash.ToLowerInvariant()
+            $item.bundleSha256 = $sha
+            $item.sourceRelease = "media-runtime-windows-$($item.version)-xfilesuite.$($item.releaseRevision)"
+          }
+          if ($env:COMPONENT -in @('all', 'oxipng')) {
+            $item = $data.components.oxipng
+            $archive = "native_deps/oxipng/dist-windows/oxipng-$($item.version)-windows-x64.zip"
+            $sha = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+            $item.bundleSha256 = $sha
+            $item.sourceRelease = "https://github.com/oxipng/oxipng/releases/tag/v$($item.version)"
+          }
+          $data | ConvertTo-Json -Depth 8 | Set-Content $path
+          Get-Content $path -Raw | ConvertFrom-Json | Out-Null
+      - name: Publish Windows source, notices and build records on GitHub
+        if: ${{ inputs.mode == 'publish' }}
+        shell: pwsh
+        run: |
+          $releaseRepo = 'XFileSuite/XFileSuite'
+          function Publish-Source($release, $archive) {
+          $originalGhToken = $env:GH_TOKEN
+          $env:GH_TOKEN = $env:SOURCE_WRITE_TOKEN
+          try {
+            gh release view $release --repo $releaseRepo 2>$null
+            if ($LASTEXITCODE -ne 0) {
+              gh release create $release --repo $releaseRepo --title $release --notes 'Corresponding source, notices, build information, and checksums for XFileSuite Windows native dependencies.'
+              if ($LASTEXITCODE -ne 0) { throw "Unable to create corresponding source release $release" }
+            }
+            gh release upload $release $archive "$archive.sha256" --repo $releaseRepo --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Unable to upload corresponding source release $release" }
+          } finally {
+            $env:GH_TOKEN = $originalGhToken
+          }
+          }
+          $manifest = Get-Content native_deps/manifests/windows.json -Raw | ConvertFrom-Json
+          if ($env:COMPONENT -in @('all', 'imagemagick')) { Publish-Source $manifest.components.imagemagick.sourceRelease (Get-ChildItem native_deps/imagemagick/dist-windows/xfilesuite-*-source.tar.gz | Select-Object -First 1).FullName }
+          if ($env:COMPONENT -in @('all', 'media-runtime')) { Publish-Source $manifest.components.mediaRuntime.sourceRelease (Get-ChildItem native_deps/media_runtime/dist/xfilesuite-media-runtime-windows-*-source.tar.gz | Select-Object -First 1).FullName }
+      - name: Publish selected private Windows runtime packages
+        if: ${{ inputs.mode == 'publish' }}
+        shell: pwsh
+        run: |
+          $manifest = Get-Content native_deps/manifests/windows.json -Raw | ConvertFrom-Json
+          if ($env:COMPONENT -in @('all', 'imagemagick')) {
+            ruby native_deps/publish-release-asset.rb windows imagemagick package "native_deps/imagemagick/dist-windows/imagemagick-$($manifest.components.imagemagick.version)-windows-x64.zip"
+            if ($LASTEXITCODE -ne 0) { throw "Unable to publish the Windows runtime package" }
+          }
+          if ($env:COMPONENT -in @('all', 'media-runtime')) {
+            $archive = Get-ChildItem "native_deps/media_runtime/dist/media-runtime-windows-*.tar.gz" | Select-Object -First 1
+            ruby native_deps/publish-release-asset.rb windows mediaRuntime package $archive.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Unable to publish the Windows runtime package" }
+          }
+          if ($env:COMPONENT -in @('all', 'oxipng')) {
+            ruby native_deps/publish-release-asset.rb windows oxipng package "native_deps/oxipng/dist-windows/oxipng-$($manifest.components.oxipng.version)-windows-x64.zip"
+            if ($LASTEXITCODE -ne 0) { throw "Unable to publish the Windows runtime package" }
+          }
+      - name: Generate Windows SBOM
+        shell: pwsh
+        run: |
+          ruby native_deps/generate-sbom.rb native_deps/manifests/windows.json native_deps/sbom-windows.json
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to generate the Windows SBOM' }
+      - name: Publish Windows SBOM
+        if: ${{ inputs.mode == 'publish' }}
+        shell: pwsh
+        run: |
+          ruby native_deps/publish-release-asset.rb windows - metadata native_deps/sbom-windows.json
+          if ($LASTEXITCODE -ne 0) { throw "Unable to publish the Windows SBOM" }
+      - name: Commit and mirror the Windows manifest
+        if: ${{ inputs.mode == 'publish' }}
+        shell: pwsh
+        run: |
+          git config user.name 'xfilesuite-release-bot'; git config user.email 'release-bot@xfilesuite.com'
+          git add native_deps/manifests/windows.json native_deps/sbom-windows.json
+          git diff --cached --quiet; if ($LASTEXITCODE -ne 0) {
+            git commit -m 'chore: publish Windows native dependency manifest and SBOM'
+            $pushed = $false
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              git push origin HEAD:main
+              if ($LASTEXITCODE -eq 0) { $pushed = $true; break }
+              if ($attempt -eq 3) { throw 'Unable to publish the Windows manifest after retries' }
+              git fetch origin main
+              if ($LASTEXITCODE -ne 0) { throw 'Unable to fetch main before retrying the Windows manifest push' }
+              git rebase origin/main
+              if ($LASTEXITCODE -ne 0) { throw 'Unable to rebase the Windows manifest commit onto main' }
+            }
+            if (-not $pushed) { throw 'Unable to publish the Windows manifest' }
+          }
+          git clone "https://x-access-token:$env:SOURCE_WRITE_TOKEN@github.com/XFileSuite/XFileSuiteSource.git" "$env:RUNNER_TEMP/XFileSuiteSource" --depth 1
+          Copy-Item native_deps/manifests/windows.json "$env:RUNNER_TEMP/XFileSuiteSource/native_deps/manifests/windows.json"
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/XFileSuiteSource/native_deps/sbom" | Out-Null
+          Copy-Item native_deps/sbom-windows.json "$env:RUNNER_TEMP/XFileSuiteSource/native_deps/sbom/sbom-windows.json"
+          git -C "$env:RUNNER_TEMP/XFileSuiteSource" config user.name 'xfilesuite-release-bot'; git -C "$env:RUNNER_TEMP/XFileSuiteSource" config user.email 'release-bot@xfilesuite.com'
+          git -C "$env:RUNNER_TEMP/XFileSuiteSource" add native_deps/manifests/windows.json native_deps/sbom/sbom-windows.json
+          git -C "$env:RUNNER_TEMP/XFileSuiteSource" diff --cached --quiet; if ($LASTEXITCODE -ne 0) {
+            git -C "$env:RUNNER_TEMP/XFileSuiteSource" commit -m 'chore: publish Windows native dependency manifest and SBOM'
+            if ($LASTEXITCODE -ne 0) { throw 'Unable to commit the Windows manifest in XFileSuiteSource' }
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              git -C "$env:RUNNER_TEMP/XFileSuiteSource" push origin HEAD:main
+              if ($LASTEXITCODE -eq 0) { break }
+              if ($attempt -eq 3) { throw 'Unable to push the Windows manifest to XFileSuiteSource' }
+              git -C "$env:RUNNER_TEMP/XFileSuiteSource" fetch origin main
+              if ($LASTEXITCODE -ne 0) { throw 'Unable to fetch XFileSuiteSource before retrying' }
+              git -C "$env:RUNNER_TEMP/XFileSuiteSource" rebase origin/main
+              if ($LASTEXITCODE -ne 0) { throw 'Unable to rebase XFileSuiteSource before retrying' }
+            }
+          }
+          gh repo clone XFileSuite/XFileSuite "$env:RUNNER_TEMP/XFileSuite" -- --depth 1
+          git -C "$env:RUNNER_TEMP/XFileSuite" remote set-url origin "https://x-access-token:$env:SOURCE_WRITE_TOKEN@github.com/XFileSuite/XFileSuite.git"
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/XFileSuite/native-deps" | Out-Null
+          ruby native_deps/public-manifest.rb native_deps/manifests/windows.json "$env:RUNNER_TEMP/XFileSuite/native-deps/windows.json"
+          if ($LASTEXITCODE -ne 0) { throw "Unable to export the public manifest" }
+          Copy-Item native_deps/sbom-windows.json "$env:RUNNER_TEMP/XFileSuite/native-deps/sbom-windows.json"
+          git -C "$env:RUNNER_TEMP/XFileSuite" config user.name 'xfilesuite-release-bot'; git -C "$env:RUNNER_TEMP/XFileSuite" config user.email 'release-bot@xfilesuite.com'
+          git -C "$env:RUNNER_TEMP/XFileSuite" add native-deps/windows.json native-deps/sbom-windows.json
+          git -C "$env:RUNNER_TEMP/XFileSuite" diff --cached --quiet; if ($LASTEXITCODE -ne 0) {
+            git -C "$env:RUNNER_TEMP/XFileSuite" commit -m 'chore: publish Windows native dependency manifest and SBOM'
+            if ($LASTEXITCODE -ne 0) { throw 'Unable to commit the Windows manifest in XFileSuite' }
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              git -C "$env:RUNNER_TEMP/XFileSuite" push origin HEAD:main
+              if ($LASTEXITCODE -eq 0) { break }
+              if ($attempt -eq 3) { throw 'Unable to push the Windows manifest to XFileSuite' }
+              git -C "$env:RUNNER_TEMP/XFileSuite" fetch origin main
+              if ($LASTEXITCODE -ne 0) { throw 'Unable to fetch XFileSuite before retrying' }
+              git -C "$env:RUNNER_TEMP/XFileSuite" rebase origin/main
+              if ($LASTEXITCODE -ne 0) { throw 'Unable to rebase XFileSuite before retrying' }
+            }
+          }
+      - name: Save failed build log to the private packages repository
+        if: ${{ failure() && inputs.mode == 'publish' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.XFILESUITE_SOURCE_WRITE_TOKEN }}
+        run: |
+          log="$RUNNER_TEMP/native-build.log"
+          if [[ -s "$log" ]]; then
+            tag="build-log-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}"
+            gh release create "$tag" "$log" \
+              --repo XFileSuite/XFileSuiteNativeDepsPackages \
+              --draft --title "$tag" --notes "Build diagnostics for Actions run $GITHUB_RUN_ID."
+          fi
+
+
+  mark-complete-batch:
+    needs: [validate-inputs, publish-ios, publish-macos, publish-windows]
+    if: ${{ inputs.mode == 'publish' && inputs.platform == 'all' && inputs.component == 'all' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    env:
+      GH_TOKEN: ${{ secrets.XFILESUITE_SOURCE_WRITE_TOKEN }}
+      RELEASE_BATCH: ${{ needs.validate-inputs.outputs.release-batch }}
+    steps:
+      - name: Mark the complete dependency batch as latest
+        run: gh release edit "deps-$RELEASE_BATCH" --repo XFileSuite/XFileSuiteNativeDepsPackages --latest
