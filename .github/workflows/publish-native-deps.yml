@@ -412,6 +412,8 @@ jobs:
         shell: pwsh
         run: |
           $manifest = Get-Content native_deps/manifests/windows.json -Raw | ConvertFrom-Json
+          $macos = Get-Content native_deps/manifests/macos.json -Raw | ConvertFrom-Json
+          "RESVG_VERSION=$($macos.components.resvg.version)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           $ffmpegVersion = $manifest.components.mediaRuntime.version -replace '-mpv-.*$', ''
           "FFMPEG_VERSION=$ffmpegVersion" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           "IMAGEMAGICK_VERSION=$($manifest.components.imagemagick.version)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
@@ -453,6 +455,9 @@ jobs:
       - name: Build Oxipng for Windows x64
         shell: pwsh
         run: native_deps/oxipng/build-windows.ps1 *> "$env:RUNNER_TEMP/native-build.log"
+      - name: Build resvg for Windows x64
+        shell: pwsh
+        run: native_deps/resvg/build-windows.ps1 -Version $env:RESVG_VERSION *> "$env:RUNNER_TEMP/native-build.log"
       - name: Build ONNX Runtime for Windows x64
         shell: pwsh
         run: native_deps/onnxruntime/build-windows.ps1 *> "$env:RUNNER_TEMP/native-build.log"
@@ -486,6 +491,14 @@ jobs:
           $sha = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
           $item.bundleSha256 = $sha
           $item.sourceRelease = "https://github.com/oxipng/oxipng/releases/tag/v$($item.version)"
+          $resvgSha = (Get-FileHash -Algorithm SHA256 'native_deps/resvg/dist-windows/resvg-windows-x64.zip').Hash.ToLowerInvariant()
+          $data.components | Add-Member -Force -NotePropertyName resvg -NotePropertyValue ([PSCustomObject]@{
+            version = $env:RESVG_VERSION
+            releaseRevision = 1
+            architecture = 'x64'
+            bundleSha256 = $resvgSha
+            sourceRelease = "https://github.com/linebender/resvg/releases/tag/v$env:RESVG_VERSION"
+          })
           if (-not $data.components.PSObject.Properties['onnxruntime']) {
             $ortObj = [PSCustomObject]@{
               version = '1.23.2'
@@ -536,6 +549,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Unable to publish the Windows runtime package" }
           ruby native_deps/publish-release-asset.rb windows oxipng package "native_deps/oxipng/dist-windows/oxipng-$($manifest.components.oxipng.version)-windows-x64.zip"
           if ($LASTEXITCODE -ne 0) { throw "Unable to publish the Windows runtime package" }
+          ruby native_deps/publish-release-asset.rb windows resvg package native_deps/resvg/dist-windows/resvg-windows-x64.zip
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to publish the Windows resvg package' }
           ruby native_deps/publish-release-asset.rb windows onnxruntime package "native_deps/onnxruntime/dist-windows/onnxruntime-$($manifest.components.onnxruntime.version)-windows-x64.zip"
           if ($LASTEXITCODE -ne 0) { throw "Unable to publish the Windows runtime package" }
       - name: Generate Windows SBOM
