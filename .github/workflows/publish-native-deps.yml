@@ -81,7 +81,9 @@ jobs:
             ~/Library/Caches/Homebrew
             ~/Library/Caches/pip
           key: ios-brew-v2-${{ hashFiles('native_deps/ios/build.py') }}
-          restore-keys: ios-brew-v2-
+          restore-keys: |
+            ios-brew-v2-
+            ios-brew-
       - name: Install build tools
         if: ${{ steps.plan.outputs.iosRuntime == 'true' }}
         run: |
@@ -113,7 +115,9 @@ jobs:
             ~/.cargo/git/db
             native_deps/ios/work/rust-target
           key: ios-cargo-v2-${{ hashFiles('native_deps/oxipng/ffi/Cargo.lock', 'native_deps/ios/sources.lock.json') }}
-          restore-keys: ios-cargo-v2-
+          restore-keys: |
+            ios-cargo-v2-
+            ios-cargo-
       - name: Check build guardrails
         if: ${{ steps.plan.outputs.iosRuntime == 'true' }}
         run: python3 -m unittest discover -s native_deps/ios/tests -p 'test_*.py'
@@ -270,7 +274,9 @@ jobs:
             ~/Library/Caches/Homebrew
             ~/Library/Caches/pip
           key: macos-brew-v2-meson-1.3.2
-          restore-keys: macos-brew-v2-
+          restore-keys: |
+            macos-brew-v2-
+            macos-brew-
       - name: Install native build tools
         if: ${{ steps.plan.outputs.need_brew == 'true' }}
         run: |
@@ -292,6 +298,14 @@ jobs:
           path: .cache/ccache/macos
           key: macos-ccache-v1-${{ hashFiles('native_deps/media_runtime/build-macos.sh', 'native_deps/ffmpeg/build.sh', 'native_deps/imagemagick/build-macos.sh', 'native_deps/ktx/build-macos.sh') }}
           restore-keys: macos-ccache-v1-
+      - name: Cache macOS FFmpeg codec dependencies
+        if: ${{ steps.plan.outputs.mediaRuntime == 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            native_deps/media_runtime/work/ffmpeg/codec-prefix-arm64
+            native_deps/media_runtime/work/ffmpeg/codec-prefix-x86_64
+          key: macos-ffmpeg-codecs-v1-${{ hashFiles('native_deps/ffmpeg/build.sh') }}
       - name: Cache macOS source downloads
         if: ${{ steps.plan.outputs.any_built == 'true' }}
         uses: actions/cache@v4
@@ -304,7 +318,9 @@ jobs:
             native_deps/ktx/work/downloads
             native_deps/onnxruntime/work/downloads
           key: macos-downloads-v2-${{ hashFiles('native_deps/ktx/build-macos.sh', 'native_deps/imagemagick/build-macos.sh', 'native_deps/media_runtime/build-macos.sh', 'native_deps/ffmpeg/build.sh', 'native_deps/onnxruntime/build-macos.sh') }}
-          restore-keys: macos-downloads-v2-
+          restore-keys: |
+            macos-downloads-v2-
+            macos-downloads-
       - name: Cache Cargo crates for macOS
         if: ${{ steps.plan.outputs.need_rust == 'true' }}
         uses: actions/cache@v4
@@ -315,7 +331,9 @@ jobs:
             ~/.cargo/git/db
             native_deps/oxipng/work/ffi/target
           key: macos-cargo-v2-${{ hashFiles('native_deps/oxipng/ffi/Cargo.lock', 'native_deps/resvg/build-macos.sh') }}
-          restore-keys: macos-cargo-v2-
+          restore-keys: |
+            macos-cargo-v2-
+            macos-cargo-
       - name: Build shared media runtime
         if: ${{ steps.plan.outputs.mediaRuntime == 'true' }}
         env:
@@ -760,7 +778,9 @@ jobs:
             native_deps/ktx/work/downloads
             native_deps/onnxruntime/work/downloads
           key: windows-downloads-v2-${{ hashFiles('native_deps/ktx/build-windows.ps1', 'native_deps/imagemagick/build-windows.sh', 'native_deps/media_runtime/build-windows.sh', 'native_deps/ffmpeg/build-windows.sh', 'native_deps/onnxruntime/build-windows.ps1') }}
-          restore-keys: windows-downloads-v2-
+          restore-keys: |
+            windows-downloads-v2-
+            windows-downloads-
       - name: Cache Cargo crates for Windows
         if: ${{ steps.plan.outputs.need_rust == 'true' }}
         uses: actions/cache@v4
@@ -771,7 +791,9 @@ jobs:
             ~/.cargo/git/db
             native_deps/oxipng/work/ffi-windows/target
           key: windows-cargo-v2-${{ hashFiles('native_deps/oxipng/ffi/Cargo.lock', 'native_deps/resvg/build-windows.ps1') }}
-          restore-keys: windows-cargo-v2-
+          restore-keys: |
+            windows-cargo-v2-
+            windows-cargo-
       - name: Build shared media runtime for Windows x64
         if: ${{ steps.plan.outputs.mediaRuntime == 'true' }}
         shell: msys2 {0}
