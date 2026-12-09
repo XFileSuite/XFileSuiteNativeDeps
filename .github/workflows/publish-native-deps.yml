@@ -716,7 +716,6 @@ jobs:
         with:
           path: native_deps/imagemagick/work-windows/delegate-prefix
           key: windows-im-delegates-${{ hashFiles('native_deps/imagemagick/build-windows.sh', 'native_deps/vendor/libtiff/**') }}
-          restore-keys: windows-im-delegates-
       - name: Cache Windows source downloads
         if: ${{ steps.plan.outputs.any_built == 'true' }}
         uses: actions/cache@v4
