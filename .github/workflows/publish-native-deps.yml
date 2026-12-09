@@ -8,6 +8,15 @@ on:
         type: choice
         options: [all, macos, windows, ios]
         default: all
+      component:
+        description: Component to build (all skips unchanged verified components)
+        type: choice
+        options: [all, mediaRuntime, imagemagick, resvg, oxipng, ktx, onnxruntime, iosRuntime]
+        default: all
+      force_rebuild:
+        description: Ignore recipeSha256 cache and rebuild selected components
+        type: boolean
+        default: false
 
 concurrency:
   group: native-deps-${{ github.event_name }}-${{ github.ref }}
@@ -54,29 +63,68 @@ jobs:
           ref: ${{ needs.prepare-batch.outputs.source-sha }}
           fetch-depth: 0
           token: ${{ secrets.XFILESUITE_SOURCE_WRITE_TOKEN }}
+      - name: Plan iOS build
+        id: plan
+        env:
+          RECIPE_ENV_FINGERPRINT: 'runner=macos-15;rust=1.98.1;meson=1.11.2'
+        run: ruby native_deps/build-plan.rb ios "${{ inputs.component }}" "${{ inputs.force_rebuild }}" "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
+        if: ${{ steps.plan.outputs.iosRuntime == 'true' }}
         with:
           toolchain: '1.98.1'
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
       - name: Install build tools
+        if: ${{ steps.plan.outputs.iosRuntime == 'true' }}
         run: |
           brew install autoconf automake libtool cmake ninja pkg-config
           python3 -m venv "$RUNNER_TEMP/ios-build-tools"
           "$RUNNER_TEMP/ios-build-tools/bin/pip" install 'meson==1.11.2'
           echo "$RUNNER_TEMP/ios-build-tools/bin" >> "$GITHUB_PATH"
+      - name: Cache iOS source downloads
+        if: ${{ steps.plan.outputs.iosRuntime == 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: native_deps/ios/work/downloads
+          key: ios-downloads-${{ hashFiles('native_deps/ios/sources.lock.json') }}
+          restore-keys: ios-downloads-
+      - name: Cache Cargo crates for iOS
+        if: ${{ steps.plan.outputs.iosRuntime == 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ios-cargo-${{ hashFiles('native_deps/oxipng/ffi/Cargo.lock', 'native_deps/ios/sources.lock.json') }}
+          restore-keys: ios-cargo-
       - name: Check build guardrails
+        if: ${{ steps.plan.outputs.iosRuntime == 'true' }}
         run: python3 -m unittest discover -s native_deps/ios/tests -p 'test_*.py'
       - name: Build device and simulator libraries
+        if: ${{ steps.plan.outputs.iosRuntime == 'true' }}
         run: |
           set -o pipefail
           python3 native_deps/ios/build.py > "$RUNNER_TEMP/native-build.log" 2>&1
       - name: Package corresponding source
+        if: ${{ steps.plan.outputs.iosRuntime == 'true' }}
         run: |
           set -o pipefail
           python3 native_deps/ios/package-source.py > "$RUNNER_TEMP/native-build.log" 2>&1
       - name: Prepare iOS release manifest and SBOM
-        run: python3 native_deps/ios/release-metadata.py
+        if: ${{ steps.plan.outputs.iosRuntime == 'true' }}
+        env:
+          RECIPE_IOS_RUNTIME: ${{ steps.plan.outputs.recipe_iosRuntime }}
+        run: |
+          python3 native_deps/ios/release-metadata.py
+          python3 -c '
+          import json, os, pathlib
+          p = pathlib.Path("native_deps/manifests/ios.json")
+          d = json.loads(p.read_text())
+          d["components"]["iosRuntime"]["recipeSha256"] = os.environ["RECIPE_IOS_RUNTIME"]
+          p.write_text(json.dumps(d, indent=2) + "\n")
+          '
       - name: Publish iOS source and runtime
+        if: ${{ steps.plan.outputs.iosRuntime == 'true' }}
         run: |
           release="$(python3 -c 'import json; print(json.load(open("native_deps/manifests/ios.json"))["components"]["iosRuntime"]["sourceRelease"])')"
           if ! gh release view "$release" --repo XFileSuite/XFileSuite >/dev/null 2>&1; then
@@ -86,6 +134,7 @@ jobs:
           ruby native_deps/publish-release-asset.rb ios iosRuntime package native_deps/ios/dist/xfilesuite-ios.tar.gz
           ruby native_deps/publish-release-asset.rb ios - metadata native_deps/sbom-ios.json
       - name: Publish iOS manifests
+        if: ${{ steps.plan.outputs.iosRuntime == 'true' }}
         run: |
           # Retry manifest-only pushes when desktop publication updates main concurrently.
           push_manifest() {
@@ -165,121 +214,208 @@ jobs:
           token: ${{ secrets.XFILESUITE_SOURCE_WRITE_TOKEN }}
       - name: Require the canonical source branch
         run: test "$GITHUB_REF" = "refs/heads/main"
+      - name: Plan macOS build
+        id: plan
+        env:
+          RECIPE_ENV_FINGERPRINT: 'runner=macos-15;rust=stable;go=stable;meson=1.3.2'
+        run: ruby native_deps/build-plan.rb macos "${{ inputs.component }}" "${{ inputs.force_rebuild }}" "$GITHUB_OUTPUT"
       - name: Set up Rust for resvg / oxipng FFI
+        if: ${{ steps.plan.outputs.need_rust == 'true' }}
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - name: Set up Go for the media runtime
+        if: ${{ steps.plan.outputs.need_go == 'true' }}
         uses: actions/setup-go@v5
         with:
           go-version: stable
           cache: false
       - name: Validate release credentials
+        if: ${{ steps.plan.outputs.any_built == 'true' }}
         run: |
           test -n "$SOURCE_WRITE_TOKEN"
           test -n "$NATIVE_DEPS_PACKAGES_WRITE_TOKEN"
       - name: Install native build tools
+        if: ${{ steps.plan.outputs.need_brew == 'true' }}
         run: |
           brew install autoconf automake libtool cmake ninja nasm pkg-config
           python3 -m venv "$RUNNER_TEMP/media-build-tools"
           "$RUNNER_TEMP/media-build-tools/bin/pip" install "meson==1.3.2"
           echo "$RUNNER_TEMP/media-build-tools/bin" >> "$GITHUB_PATH"
       - name: Install Rosetta for universal ImageMagick
+        if: ${{ steps.plan.outputs.need_rosetta == 'true' }}
         run: |
           if [ "$(uname -m)" = arm64 ] && ! arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
             sudo /usr/sbin/softwareupdate --install-rosetta --agree-to-license
           fi
           arch -x86_64 /usr/bin/true
+      - name: Cache macOS source downloads
+        if: ${{ steps.plan.outputs.any_built == 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            native_deps/media_runtime/work/ffmpeg/downloads
+            native_deps/media_runtime/work/libmpv-darwin-build/build/intermediate/downloads
+            native_deps/imagemagick/work/downloads
+            native_deps/ktx/work/downloads
+            native_deps/onnxruntime/work/downloads
+          key: macos-downloads-${{ hashFiles('native_deps/manifests/macos.json', 'native_deps/ktx/build-macos.sh', 'native_deps/imagemagick/build-macos.sh', 'native_deps/media_runtime/build-macos.sh') }}
+          restore-keys: macos-downloads-
+      - name: Cache Cargo crates for macOS
+        if: ${{ steps.plan.outputs.need_rust == 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: macos-cargo-${{ hashFiles('native_deps/oxipng/ffi/Cargo.lock', 'native_deps/manifests/macos.json') }}
+          restore-keys: macos-cargo-
       - name: Build shared media runtime
+        if: ${{ steps.plan.outputs.mediaRuntime == 'true' }}
         run: native_deps/media_runtime/build-macos.sh > "$RUNNER_TEMP/native-build.log" 2>&1
       - name: Build ImageMagick
+        if: ${{ steps.plan.outputs.imagemagick == 'true' }}
         run: |
           set -o pipefail
           native_deps/imagemagick/build-macos.sh > "$RUNNER_TEMP/native-build.log" 2>&1
       - name: Build resvg
+        if: ${{ steps.plan.outputs.resvg == 'true' }}
         run: native_deps/resvg/build-macos.sh > "$RUNNER_TEMP/native-build.log" 2>&1
       - name: Build Oxipng
+        if: ${{ steps.plan.outputs.oxipng == 'true' }}
         run: native_deps/oxipng/build-macos.sh > "$RUNNER_TEMP/native-build.log" 2>&1
       - name: Build KTX
+        if: ${{ steps.plan.outputs.ktx == 'true' }}
         run: native_deps/ktx/build-macos.sh > "$RUNNER_TEMP/native-build.log" 2>&1
       - name: Build ONNX Runtime
+        if: ${{ steps.plan.outputs.onnxruntime == 'true' }}
         run: native_deps/onnxruntime/build-macos.sh > "$RUNNER_TEMP/native-build.log" 2>&1
       - name: Create corresponding-source archives
+        if: ${{ steps.plan.outputs.any_built == 'true' }}
+        env:
+          BUILD_IMAGEMAGICK: ${{ steps.plan.outputs.imagemagick }}
+          BUILD_RESVG: ${{ steps.plan.outputs.resvg }}
+          BUILD_MEDIA_RUNTIME: ${{ steps.plan.outputs.mediaRuntime }}
         run: |
-          version="$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "imagemagick", "version")')"
-          revision="$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "imagemagick", "releaseRevision")')"
-          RELEASE_ID="imagemagick-macos-${version}-xfilesuite.${revision}" native_deps/imagemagick/package-source.sh > "$RUNNER_TEMP/native-build.log" 2>&1
-          version="$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "resvg", "version")')"
-          revision="$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "resvg", "releaseRevision")')"
-          RELEASE_ID="resvg-macos-${version}-xfilesuite.${revision}" native_deps/resvg/package-source.sh > "$RUNNER_TEMP/native-build.log" 2>&1
-          native_deps/media_runtime/package-source.sh > "$RUNNER_TEMP/native-build.log" 2>&1
+          if [ "$BUILD_IMAGEMAGICK" = "true" ]; then
+            version="$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "imagemagick", "version")')"
+            revision="$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "imagemagick", "releaseRevision")')"
+            RELEASE_ID="imagemagick-macos-${version}-xfilesuite.${revision}" native_deps/imagemagick/package-source.sh > "$RUNNER_TEMP/native-build.log" 2>&1
+          fi
+          if [ "$BUILD_RESVG" = "true" ]; then
+            version="$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "resvg", "version")')"
+            revision="$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "resvg", "releaseRevision")')"
+            RELEASE_ID="resvg-macos-${version}-xfilesuite.${revision}" native_deps/resvg/package-source.sh > "$RUNNER_TEMP/native-build.log" 2>&1
+          fi
+          if [ "$BUILD_MEDIA_RUNTIME" = "true" ]; then
+            native_deps/media_runtime/package-source.sh > "$RUNNER_TEMP/native-build.log" 2>&1
+          fi
       - name: Update manifest with final binary hashes
+        if: ${{ steps.plan.outputs.any_built == 'true' }}
+        env:
+          BUILD_IMAGEMAGICK: ${{ steps.plan.outputs.imagemagick }}
+          BUILD_RESVG: ${{ steps.plan.outputs.resvg }}
+          BUILD_OXIPNG: ${{ steps.plan.outputs.oxipng }}
+          BUILD_KTX: ${{ steps.plan.outputs.ktx }}
+          BUILD_ONNXRUNTIME: ${{ steps.plan.outputs.onnxruntime }}
+          BUILD_MEDIA_RUNTIME: ${{ steps.plan.outputs.mediaRuntime }}
+          RECIPE_IMAGEMAGICK: ${{ steps.plan.outputs.recipe_imagemagick }}
+          RECIPE_RESVG: ${{ steps.plan.outputs.recipe_resvg }}
+          RECIPE_OXIPNG: ${{ steps.plan.outputs.recipe_oxipng }}
+          RECIPE_KTX: ${{ steps.plan.outputs.recipe_ktx }}
+          RECIPE_ONNXRUNTIME: ${{ steps.plan.outputs.recipe_onnxruntime }}
+          RECIPE_MEDIA_RUNTIME: ${{ steps.plan.outputs.recipe_mediaRuntime }}
         run: |
           # The quoted program is Ruby; backticks execute inside Ruby.
           # shellcheck disable=SC2016
           ruby -rjson -e '
             path = "native_deps/manifests/macos.json"
             data = JSON.parse(File.read(path))
-            item = data["components"]["imagemagick"]
-            item["architecture"] = "universal"
-            item.delete("binarySha256")
-            sha = `shasum -a 256 native_deps/imagemagick/dist/imagemagick-macos-universal.tar.gz`.split.first
-            item["bundleSha256"] = sha
-            symbol_sha = `shasum -a 256 native_deps/imagemagick/dist/imagemagick-macos-universal.symbols.tar.gz`.split.first
-            item["symbolsSha256"] = symbol_sha
-            item["sourceRelease"] = "imagemagick-macos-#{item["version"]}-xfilesuite.#{item.fetch("releaseRevision")}"
-            item = data["components"]["resvg"]
-            sha = `shasum -a 256 native_deps/resvg/dist/resvg-macos-universal`.split.first
-            item["binarySha256"] = sha
-            symbol_sha = `shasum -a 256 native_deps/resvg/dist/resvg-macos-universal.symbols.tar.gz`.split.first
-            item["symbolsSha256"] = symbol_sha
-            item["sourceRelease"] = "resvg-macos-#{item["version"]}-xfilesuite.#{item.fetch("releaseRevision")}"
-            item = data["components"]["oxipng"]
-            sha = `shasum -a 256 native_deps/oxipng/dist/oxipng-macos-universal.tar.gz`.split.first
-            item["bundleSha256"] = sha
-            symbol_sha = `shasum -a 256 native_deps/oxipng/dist/oxipng-macos-universal.symbols.tar.gz`.split.first
-            item["symbolsSha256"] = symbol_sha
-            item["sourceRelease"] = "https://github.com/oxipng/oxipng/releases/tag/v#{item["version"]}"
-            item = data["components"]["ktx"] ||= {
-              "version" => "4.4.2",
-              "releaseRevision" => 1,
-              "architecture" => "universal"
-            }
-            sha = `shasum -a 256 native_deps/ktx/dist/ktx-macos-universal.tar.gz`.split.first
-            item["bundleSha256"] = sha
-            symbol_sha = `shasum -a 256 native_deps/ktx/dist/ktx-macos-universal.symbols.tar.gz`.split.first
-            item["symbolsSha256"] = symbol_sha
-            item["sourceRelease"] = "https://github.com/KhronosGroup/KTX-Software/releases/tag/v#{item["version"]}"
-            item = data["components"]["onnxruntime"] ||= {
-              "version" => "1.23.2",
-              "releaseRevision" => 1,
-              "architecture" => "universal"
-            }
-            sha = `shasum -a 256 native_deps/onnxruntime/dist/onnxruntime-macos-universal.tar.gz`.split.first
-            item["bundleSha256"] = sha
-            item["sourceRelease"] = "https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/#{item["version"]}"
+            if ENV["BUILD_IMAGEMAGICK"] == "true"
+              item = data["components"]["imagemagick"]
+              item["architecture"] = "universal"
+              item.delete("binarySha256")
+              sha = `shasum -a 256 native_deps/imagemagick/dist/imagemagick-macos-universal.tar.gz`.split.first
+              item["bundleSha256"] = sha
+              symbol_sha = `shasum -a 256 native_deps/imagemagick/dist/imagemagick-macos-universal.symbols.tar.gz`.split.first
+              item["symbolsSha256"] = symbol_sha
+              item["sourceRelease"] = "imagemagick-macos-#{item["version"]}-xfilesuite.#{item.fetch("releaseRevision")}"
+              item["recipeSha256"] = ENV.fetch("RECIPE_IMAGEMAGICK")
+            end
+            if ENV["BUILD_RESVG"] == "true"
+              item = data["components"]["resvg"]
+              sha = `shasum -a 256 native_deps/resvg/dist/resvg-macos-universal`.split.first
+              item["binarySha256"] = sha
+              symbol_sha = `shasum -a 256 native_deps/resvg/dist/resvg-macos-universal.symbols.tar.gz`.split.first
+              item["symbolsSha256"] = symbol_sha
+              item["sourceRelease"] = "resvg-macos-#{item["version"]}-xfilesuite.#{item.fetch("releaseRevision")}"
+              item["recipeSha256"] = ENV.fetch("RECIPE_RESVG")
+            end
+            if ENV["BUILD_OXIPNG"] == "true"
+              item = data["components"]["oxipng"]
+              sha = `shasum -a 256 native_deps/oxipng/dist/oxipng-macos-universal.tar.gz`.split.first
+              item["bundleSha256"] = sha
+              symbol_sha = `shasum -a 256 native_deps/oxipng/dist/oxipng-macos-universal.symbols.tar.gz`.split.first
+              item["symbolsSha256"] = symbol_sha
+              item["sourceRelease"] = "https://github.com/oxipng/oxipng/releases/tag/v#{item["version"]}"
+              item["recipeSha256"] = ENV.fetch("RECIPE_OXIPNG")
+            end
+            if ENV["BUILD_KTX"] == "true"
+              item = data["components"]["ktx"] ||= {
+                "version" => "4.4.2",
+                "releaseRevision" => 1,
+                "architecture" => "universal"
+              }
+              sha = `shasum -a 256 native_deps/ktx/dist/ktx-macos-universal.tar.gz`.split.first
+              item["bundleSha256"] = sha
+              symbol_sha = `shasum -a 256 native_deps/ktx/dist/ktx-macos-universal.symbols.tar.gz`.split.first
+              item["symbolsSha256"] = symbol_sha
+              item["sourceRelease"] = "https://github.com/KhronosGroup/KTX-Software/releases/tag/v#{item["version"]}"
+              item["recipeSha256"] = ENV.fetch("RECIPE_KTX")
+            end
+            if ENV["BUILD_ONNXRUNTIME"] == "true"
+              item = data["components"]["onnxruntime"] ||= {
+                "version" => "1.23.2",
+                "releaseRevision" => 1,
+                "architecture" => "universal"
+              }
+              sha = `shasum -a 256 native_deps/onnxruntime/dist/onnxruntime-macos-universal.tar.gz`.split.first
+              item["bundleSha256"] = sha
+              item["sourceRelease"] = "https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/#{item["version"]}"
+              item["recipeSha256"] = ENV.fetch("RECIPE_ONNXRUNTIME")
+            end
             data["components"].delete("ffmpeg")
-            item = data["components"]["mediaRuntime"] ||= {
-              "version" => "8.1.2-mpv-0.41.0",
-              "releaseRevision" => 1,
-              "architecture" => "universal"
-            }
-            release_id = "media-runtime-macos-#{item["version"]}-xfilesuite.#{item.fetch("releaseRevision")}"
-            archive = "native_deps/media_runtime/dist/#{release_id}.tar.gz"
-            abort "Missing macOS media runtime archive: #{archive}" unless File.file?(archive)
-            sha = `shasum -a 256 #{archive}`.split.first
-            item["bundleSha256"] = sha
-            symbol_archive = "native_deps/media_runtime/dist/#{release_id}.symbols.tar.gz"
-            abort "Missing macOS media symbols archive: #{symbol_archive}" unless File.file?(symbol_archive)
-            symbol_sha = `shasum -a 256 #{symbol_archive}`.split.first
-            abort "macOS media runtime archive resolved to symbols archive" if sha == symbol_sha
-            item["symbolsSha256"] = symbol_sha
-            item["sourceRelease"] = "media-runtime-macos-#{item["version"]}-xfilesuite.#{item.fetch("releaseRevision")}"
+            if ENV["BUILD_MEDIA_RUNTIME"] == "true"
+              item = data["components"]["mediaRuntime"] ||= {
+                "version" => "8.1.2-mpv-0.41.0",
+                "releaseRevision" => 1,
+                "architecture" => "universal"
+              }
+              release_id = "media-runtime-macos-#{item["version"]}-xfilesuite.#{item.fetch("releaseRevision")}"
+              archive = "native_deps/media_runtime/dist/#{release_id}.tar.gz"
+              abort "Missing macOS media runtime archive: #{archive}" unless File.file?(archive)
+              sha = `shasum -a 256 #{archive}`.split.first
+              item["bundleSha256"] = sha
+              symbol_archive = "native_deps/media_runtime/dist/#{release_id}.symbols.tar.gz"
+              abort "Missing macOS media symbols archive: #{symbol_archive}" unless File.file?(symbol_archive)
+              symbol_sha = `shasum -a 256 #{symbol_archive}`.split.first
+              abort "macOS media runtime archive resolved to symbols archive" if sha == symbol_sha
+              item["symbolsSha256"] = symbol_sha
+              item["sourceRelease"] = "media-runtime-macos-#{item["version"]}-xfilesuite.#{item.fetch("releaseRevision")}"
+              item["recipeSha256"] = ENV.fetch("RECIPE_MEDIA_RUNTIME")
+            end
             File.write(path, JSON.pretty_generate(data) + "\n")
           '
       - name: Generate macOS SBOM
+        if: ${{ steps.plan.outputs.any_built == 'true' }}
         run: ruby native_deps/generate-sbom.rb native_deps/manifests/macos.json native_deps/sbom-macos.json
       - name: Publish corresponding source on GitHub
+        if: ${{ steps.plan.outputs.any_built == 'true' }}
+        env:
+          BUILD_IMAGEMAGICK: ${{ steps.plan.outputs.imagemagick }}
+          BUILD_RESVG: ${{ steps.plan.outputs.resvg }}
+          BUILD_MEDIA_RUNTIME: ${{ steps.plan.outputs.mediaRuntime }}
         run: |
           release_repo="XFileSuite/XFileSuite"
           publish() {
@@ -288,39 +424,66 @@ jobs:
               GH_TOKEN="$SOURCE_WRITE_TOKEN" gh release create "$release" --repo "$release_repo" --title "$release" --notes "Corresponding source, notices, build information, and checksums for XFileSuite macOS native dependencies."
             GH_TOKEN="$SOURCE_WRITE_TOKEN" gh release upload "$release" "$archive" "$archive.sha256" --repo "$release_repo" --clobber
           }
-          archive="$(find native_deps/imagemagick/dist -name 'xfilesuite-*-source.tar.gz' -maxdepth 1 -print -quit)"
-          publish "$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "imagemagick", "sourceRelease")')" "$archive"
-          archive="$(find native_deps/resvg/dist -maxdepth 1 -name 'xfilesuite-*-source.tar.gz' -print -quit)"
-          publish "$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "resvg", "sourceRelease")')" "$archive"
-          archive="$(find native_deps/media_runtime/dist -name 'xfilesuite-*-source.tar.gz' -maxdepth 1 -print -quit)"
-          publish "$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "mediaRuntime", "sourceRelease")')" "$archive"
+          if [ "$BUILD_IMAGEMAGICK" = "true" ]; then
+            archive="$(find native_deps/imagemagick/dist -name 'xfilesuite-*-source.tar.gz' -maxdepth 1 -print -quit)"
+            publish "$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "imagemagick", "sourceRelease")')" "$archive"
+          fi
+          if [ "$BUILD_RESVG" = "true" ]; then
+            archive="$(find native_deps/resvg/dist -maxdepth 1 -name 'xfilesuite-*-source.tar.gz' -print -quit)"
+            publish "$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "resvg", "sourceRelease")')" "$archive"
+          fi
+          if [ "$BUILD_MEDIA_RUNTIME" = "true" ]; then
+            archive="$(find native_deps/media_runtime/dist -name 'xfilesuite-*-source.tar.gz' -maxdepth 1 -print -quit)"
+            publish "$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "mediaRuntime", "sourceRelease")')" "$archive"
+          fi
       - name: Publish private macOS symbol archives on GitHub
+        if: ${{ steps.plan.outputs.any_built == 'true' }}
+        env:
+          BUILD_IMAGEMAGICK: ${{ steps.plan.outputs.imagemagick }}
+          BUILD_RESVG: ${{ steps.plan.outputs.resvg }}
+          BUILD_OXIPNG: ${{ steps.plan.outputs.oxipng }}
+          BUILD_KTX: ${{ steps.plan.outputs.ktx }}
+          BUILD_MEDIA_RUNTIME: ${{ steps.plan.outputs.mediaRuntime }}
         run: |
           publish_symbols() {
             ruby native_deps/publish-release-asset.rb macos "$1" symbols "$2"
           }
-          publish_symbols imagemagick native_deps/imagemagick/dist/imagemagick-macos-universal.symbols.tar.gz
-          publish_symbols resvg native_deps/resvg/dist/resvg-macos-universal.symbols.tar.gz
-          publish_symbols oxipng native_deps/oxipng/dist/oxipng-macos-universal.symbols.tar.gz
-          publish_symbols ktx native_deps/ktx/dist/ktx-macos-universal.symbols.tar.gz
-          publish_symbols mediaRuntime "$(find native_deps/media_runtime/dist -name 'media-runtime-*.symbols.tar.gz' -maxdepth 1 -print -quit)"
+          [ "$BUILD_IMAGEMAGICK" = "true" ] && publish_symbols imagemagick native_deps/imagemagick/dist/imagemagick-macos-universal.symbols.tar.gz
+          [ "$BUILD_RESVG" = "true" ] && publish_symbols resvg native_deps/resvg/dist/resvg-macos-universal.symbols.tar.gz
+          [ "$BUILD_OXIPNG" = "true" ] && publish_symbols oxipng native_deps/oxipng/dist/oxipng-macos-universal.symbols.tar.gz
+          [ "$BUILD_KTX" = "true" ] && publish_symbols ktx native_deps/ktx/dist/ktx-macos-universal.symbols.tar.gz
+          [ "$BUILD_MEDIA_RUNTIME" = "true" ] && publish_symbols mediaRuntime "$(find native_deps/media_runtime/dist -name 'media-runtime-*.symbols.tar.gz' -maxdepth 1 -print -quit)"
+          true
       - name: Publish private macOS runtime packages
+        if: ${{ steps.plan.outputs.any_built == 'true' }}
+        env:
+          BUILD_IMAGEMAGICK: ${{ steps.plan.outputs.imagemagick }}
+          BUILD_RESVG: ${{ steps.plan.outputs.resvg }}
+          BUILD_OXIPNG: ${{ steps.plan.outputs.oxipng }}
+          BUILD_KTX: ${{ steps.plan.outputs.ktx }}
+          BUILD_ONNXRUNTIME: ${{ steps.plan.outputs.onnxruntime }}
+          BUILD_MEDIA_RUNTIME: ${{ steps.plan.outputs.mediaRuntime }}
         run: |
-          ruby native_deps/publish-release-asset.rb macos imagemagick package native_deps/imagemagick/dist/imagemagick-macos-universal.tar.gz
-          ruby native_deps/publish-release-asset.rb macos resvg package native_deps/resvg/dist/resvg-macos-universal
-          ruby native_deps/publish-release-asset.rb macos oxipng package native_deps/oxipng/dist/oxipng-macos-universal.tar.gz
-          ruby native_deps/publish-release-asset.rb macos ktx package native_deps/ktx/dist/ktx-macos-universal.tar.gz
-          ruby native_deps/publish-release-asset.rb macos onnxruntime package native_deps/onnxruntime/dist/onnxruntime-macos-universal.tar.gz
-          media_release="$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "mediaRuntime", "sourceRelease")')"
-          media_archive="native_deps/media_runtime/dist/$media_release.tar.gz"
-          test -f "$media_archive" || { echo "Missing macOS media runtime archive: $media_archive" >&2; exit 1; }
-          media_sha="$(shasum -a 256 "$media_archive" | awk '{print $1}')"
-          expected_media_sha="$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "mediaRuntime", "bundleSha256")')"
-          test "$media_sha" = "$expected_media_sha" || { echo "macOS media runtime archive SHA-256 mismatch" >&2; exit 1; }
-          ruby native_deps/publish-release-asset.rb macos mediaRuntime package "$media_archive"
+          [ "$BUILD_IMAGEMAGICK" = "true" ] && ruby native_deps/publish-release-asset.rb macos imagemagick package native_deps/imagemagick/dist/imagemagick-macos-universal.tar.gz
+          [ "$BUILD_RESVG" = "true" ] && ruby native_deps/publish-release-asset.rb macos resvg package native_deps/resvg/dist/resvg-macos-universal
+          [ "$BUILD_OXIPNG" = "true" ] && ruby native_deps/publish-release-asset.rb macos oxipng package native_deps/oxipng/dist/oxipng-macos-universal.tar.gz
+          [ "$BUILD_KTX" = "true" ] && ruby native_deps/publish-release-asset.rb macos ktx package native_deps/ktx/dist/ktx-macos-universal.tar.gz
+          [ "$BUILD_ONNXRUNTIME" = "true" ] && ruby native_deps/publish-release-asset.rb macos onnxruntime package native_deps/onnxruntime/dist/onnxruntime-macos-universal.tar.gz
+          if [ "$BUILD_MEDIA_RUNTIME" = "true" ]; then
+            media_release="$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "mediaRuntime", "sourceRelease")')"
+            media_archive="native_deps/media_runtime/dist/$media_release.tar.gz"
+            test -f "$media_archive" || { echo "Missing macOS media runtime archive: $media_archive" >&2; exit 1; }
+            media_sha="$(shasum -a 256 "$media_archive" | awk '{print $1}')"
+            expected_media_sha="$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "mediaRuntime", "bundleSha256")')"
+            test "$media_sha" = "$expected_media_sha" || { echo "macOS media runtime archive SHA-256 mismatch" >&2; exit 1; }
+            ruby native_deps/publish-release-asset.rb macos mediaRuntime package "$media_archive"
+          fi
+          true
       - name: Publish macOS SBOM
+        if: ${{ steps.plan.outputs.any_built == 'true' }}
         run: ruby native_deps/publish-release-asset.rb macos - metadata native_deps/sbom-macos.json
       - name: Commit the private package manifest
+        if: ${{ steps.plan.outputs.any_built == 'true' }}
         run: |
           git config user.name "xfilesuite-release-bot"
           git config user.email "release-bot@xfilesuite.com"
@@ -343,6 +506,7 @@ jobs:
             done
           fi
       - name: Mirror manifest to the private App source repository
+        if: ${{ steps.plan.outputs.any_built == 'true' }}
         run: |
           git clone "https://x-access-token:${SOURCE_WRITE_TOKEN}@github.com/XFileSuite/XFileSuiteSource.git" "$RUNNER_TEMP/XFileSuiteSource" --depth 1
           cp native_deps/manifests/macos.json "$RUNNER_TEMP/XFileSuiteSource/native_deps/manifests/macos.json"
@@ -361,6 +525,7 @@ jobs:
             done
           fi
       - name: Publish current manifest to the public repository
+        if: ${{ steps.plan.outputs.any_built == 'true' }}
         run: |
           gh repo clone XFileSuite/XFileSuite "$RUNNER_TEMP/XFileSuite" -- --depth 1
           git -C "$RUNNER_TEMP/XFileSuite" remote set-url origin "https://x-access-token:${SOURCE_WRITE_TOKEN}@github.com/XFileSuite/XFileSuite.git"
@@ -416,24 +581,36 @@ jobs:
       - name: Require the canonical source branch
         shell: pwsh
         run: if ($env:GITHUB_REF -ne 'refs/heads/main') { throw 'Run from main only.' }
+      - name: Plan Windows build
+        id: plan
+        shell: pwsh
+        env:
+          RECIPE_ENV_FINGERPRINT: 'runner=windows-latest;msys2=mingw64;rust=stable'
+        run: |
+          ruby native_deps/build-plan.rb windows "${{ inputs.component }}" "${{ inputs.force_rebuild }}" $env:GITHUB_OUTPUT
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to plan Windows build' }
       - name: Validate release credentials
+        if: ${{ steps.plan.outputs.any_built == 'true' }}
         shell: pwsh
         run: |
           if (-not $env:SOURCE_WRITE_TOKEN -or -not $env:NATIVE_DEPS_PACKAGES_WRITE_TOKEN) {
             throw 'Source and packages publication credentials are required.'
           }
       - name: Resolve Windows dependency versions from the manifest
+        if: ${{ steps.plan.outputs.any_built == 'true' }}
         shell: pwsh
         run: |
           $manifest = Get-Content native_deps/manifests/windows.json -Raw | ConvertFrom-Json
           $macos = Get-Content native_deps/manifests/macos.json -Raw | ConvertFrom-Json
-          "RESVG_VERSION=$($macos.components.resvg.version)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-          $ktxVersion = if ($macos.components.PSObject.Properties['ktx'] -and $macos.components.ktx.version) { $macos.components.ktx.version } else { '4.4.2' }
+          $resvgVersion = if ($manifest.components.PSObject.Properties['resvg'] -and $manifest.components.resvg.version) { $manifest.components.resvg.version } elseif ($macos.components.PSObject.Properties['resvg'] -and $macos.components.resvg.version) { $macos.components.resvg.version } else { '0.47.0' }
+          "RESVG_VERSION=$resvgVersion" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          $ktxVersion = if ($manifest.components.PSObject.Properties['ktx'] -and $manifest.components.ktx.version) { $manifest.components.ktx.version } elseif ($macos.components.PSObject.Properties['ktx'] -and $macos.components.ktx.version) { $macos.components.ktx.version } else { '4.4.2' }
           "KTX_VERSION=$ktxVersion" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           $ffmpegVersion = $manifest.components.mediaRuntime.version -replace '-mpv-.*$', ''
           "FFMPEG_VERSION=$ffmpegVersion" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           "IMAGEMAGICK_VERSION=$($manifest.components.imagemagick.version)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
       - name: Set up MSYS2 toolchain for LGPL FFmpeg and libmpv
+        if: ${{ steps.plan.outputs.need_msys2 == 'true' }}
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
@@ -452,7 +629,38 @@ jobs:
             mingw-w64-x86_64-iconv p7zip mingw-w64-x86_64-python
             autoconf automake libtool
             mingw-w64-x86_64-zlib mingw-w64-x86_64-bzip2 zip unzip
+      - name: Cache Windows MSYS2 ccache
+        if: ${{ steps.plan.outputs.need_msys2 == 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: .cache/ccache/windows
+          key: windows-ccache-${{ hashFiles('native_deps/media_runtime/**', 'native_deps/imagemagick/**') }}
+          restore-keys: windows-ccache-
+      - name: Cache Windows source downloads
+        if: ${{ steps.plan.outputs.any_built == 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            native_deps/media_runtime/work/ffmpeg/downloads
+            native_deps/media_runtime/work/mpv-*.tar.gz
+            native_deps/media_runtime/work/mingw-w64-*.tar.zst
+            native_deps/imagemagick/work-windows/downloads
+            native_deps/ktx/work/downloads
+            native_deps/onnxruntime/work/downloads
+          key: windows-downloads-${{ hashFiles('native_deps/manifests/windows.json', 'native_deps/manifests/macos.json', 'native_deps/ktx/build-windows.ps1', 'native_deps/imagemagick/build-windows.sh') }}
+          restore-keys: windows-downloads-
+      - name: Cache Cargo crates for Windows
+        if: ${{ steps.plan.outputs.need_rust == 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: windows-cargo-${{ hashFiles('native_deps/oxipng/ffi/Cargo.lock', 'native_deps/manifests/macos.json') }}
+          restore-keys: windows-cargo-
       - name: Build shared media runtime for Windows x64
+        if: ${{ steps.plan.outputs.mediaRuntime == 'true' }}
         shell: msys2 {0}
         env:
           GH_TOKEN: ${{ secrets.FILEPEEK_REPO_TOKEN }}
@@ -462,89 +670,140 @@ jobs:
           native_deps/media_runtime/build-windows.sh > "$RUNNER_TEMP/native-build.log" 2>&1
 
       - name: Build the complete ImageMagick Windows runtime with LibRaw
+        if: ${{ steps.plan.outputs.imagemagick == 'true' }}
         shell: msys2 {0}
         run: native_deps/imagemagick/build-windows.sh > "$RUNNER_TEMP/native-build.log" 2>&1
       - name: Set up Rust for Oxipng FFI (Windows)
+        if: ${{ steps.plan.outputs.need_rust == 'true' }}
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
       - name: Build Oxipng for Windows x64
+        if: ${{ steps.plan.outputs.oxipng == 'true' }}
         shell: pwsh
         run: native_deps/oxipng/build-windows.ps1 *> "$env:RUNNER_TEMP/native-build.log"
       - name: Build resvg for Windows x64
+        if: ${{ steps.plan.outputs.resvg == 'true' }}
         shell: pwsh
         run: native_deps/resvg/build-windows.ps1 -Version $env:RESVG_VERSION *> "$env:RUNNER_TEMP/native-build.log"
       - name: Build KTX for Windows x64
+        if: ${{ steps.plan.outputs.ktx == 'true' }}
         shell: pwsh
         run: native_deps/ktx/build-windows.ps1 -Version $env:KTX_VERSION *> "$env:RUNNER_TEMP/native-build.log"
       - name: Build ONNX Runtime for Windows x64
+        if: ${{ steps.plan.outputs.onnxruntime == 'true' }}
         shell: pwsh
         run: native_deps/onnxruntime/build-windows.ps1 *> "$env:RUNNER_TEMP/native-build.log"
       - name: Create Windows corresponding-source archives
+        if: ${{ steps.plan.outputs.any_built == 'true' }}
         shell: pwsh
+        env:
+          BUILD_IMAGEMAGICK: ${{ steps.plan.outputs.imagemagick }}
+          BUILD_MEDIA_RUNTIME: ${{ steps.plan.outputs.mediaRuntime }}
         run: |
           $manifest = Get-Content native_deps/manifests/windows.json -Raw | ConvertFrom-Json
-          $env:PLATFORM = 'windows'
-          $env:RELEASE_ID = "imagemagick-windows-$($manifest.components.imagemagick.version)-xfilesuite.$($manifest.components.imagemagick.releaseRevision)"
-          $env:OUT_DIR = 'native_deps/imagemagick/dist-windows'
-          $env:IMAGEMAGICK_BUILT_SOURCES_DIR = 'native_deps/imagemagick/work-windows/sources'
-          bash native_deps/imagemagick/package-source.sh *> "$env:RUNNER_TEMP/native-build.log"
-          if ($LASTEXITCODE -ne 0) { throw 'Unable to create the Windows ImageMagick corresponding-source archive' }
-          bash native_deps/media_runtime/package-windows-source.sh *> "$env:RUNNER_TEMP/native-build.log"
+          if ($env:BUILD_IMAGEMAGICK -eq 'true') {
+            $env:PLATFORM = 'windows'
+            $env:RELEASE_ID = "imagemagick-windows-$($manifest.components.imagemagick.version)-xfilesuite.$($manifest.components.imagemagick.releaseRevision)"
+            $env:OUT_DIR = 'native_deps/imagemagick/dist-windows'
+            $env:IMAGEMAGICK_BUILT_SOURCES_DIR = 'native_deps/imagemagick/work-windows/sources'
+            bash native_deps/imagemagick/package-source.sh *> "$env:RUNNER_TEMP/native-build.log"
+            if ($LASTEXITCODE -ne 0) { throw 'Unable to create the Windows ImageMagick corresponding-source archive' }
+          }
+          if ($env:BUILD_MEDIA_RUNTIME -eq 'true') {
+            bash native_deps/media_runtime/package-windows-source.sh *> "$env:RUNNER_TEMP/native-build.log"
+            if ($LASTEXITCODE -ne 0) { throw 'Unable to create the Windows media runtime corresponding-source archive' }
+          }
       - name: Update the Windows manifest with final hashes
+        if: ${{ steps.plan.outputs.any_built == 'true' }}
         shell: pwsh
+        env:
+          BUILD_IMAGEMAGICK: ${{ steps.plan.outputs.imagemagick }}
+          BUILD_MEDIA_RUNTIME: ${{ steps.plan.outputs.mediaRuntime }}
+          BUILD_OXIPNG: ${{ steps.plan.outputs.oxipng }}
+          BUILD_RESVG: ${{ steps.plan.outputs.resvg }}
+          BUILD_KTX: ${{ steps.plan.outputs.ktx }}
+          BUILD_ONNXRUNTIME: ${{ steps.plan.outputs.onnxruntime }}
+          RECIPE_IMAGEMAGICK: ${{ steps.plan.outputs.recipe_imagemagick }}
+          RECIPE_MEDIA_RUNTIME: ${{ steps.plan.outputs.recipe_mediaRuntime }}
+          RECIPE_OXIPNG: ${{ steps.plan.outputs.recipe_oxipng }}
+          RECIPE_RESVG: ${{ steps.plan.outputs.recipe_resvg }}
+          RECIPE_KTX: ${{ steps.plan.outputs.recipe_ktx }}
+          RECIPE_ONNXRUNTIME: ${{ steps.plan.outputs.recipe_onnxruntime }}
         run: |
           $path = 'native_deps/manifests/windows.json'
           $data = Get-Content $path -Raw | ConvertFrom-Json
-          $item = $data.components.imagemagick
-          $sha = (Get-FileHash -Algorithm SHA256 "native_deps/imagemagick/dist-windows/imagemagick-$($item.version)-windows-x64.zip").Hash.ToLowerInvariant()
-          $item.bundleSha256 = $sha
-          $item.sourceRelease = "imagemagick-windows-$($item.version)-xfilesuite.$($item.releaseRevision)"
-          $item = $data.components.mediaRuntime
-          $archive = Get-ChildItem "native_deps/media_runtime/dist/media-runtime-windows-*.tar.gz" | Select-Object -First 1
-          $sha = (Get-FileHash -Algorithm SHA256 $archive.FullName).Hash.ToLowerInvariant()
-          $item.bundleSha256 = $sha
-          $item.sourceRelease = "media-runtime-windows-$($item.version)-xfilesuite.$($item.releaseRevision)"
-          $item = $data.components.oxipng
-          $archive = "native_deps/oxipng/dist-windows/oxipng-$($item.version)-windows-x64.zip"
-          $sha = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
-          $item.bundleSha256 = $sha
-          $item.sourceRelease = "https://github.com/oxipng/oxipng/releases/tag/v$($item.version)"
-          $resvgSha = (Get-FileHash -Algorithm SHA256 'native_deps/resvg/dist-windows/resvg-windows-x64.zip').Hash.ToLowerInvariant()
-          $data.components | Add-Member -Force -NotePropertyName resvg -NotePropertyValue ([PSCustomObject]@{
-            version = $env:RESVG_VERSION
-            releaseRevision = 1
-            architecture = 'x64'
-            bundleSha256 = $resvgSha
-            sourceRelease = "https://github.com/linebender/resvg/releases/tag/v$env:RESVG_VERSION"
-          })
-          $ktxSha = (Get-FileHash -Algorithm SHA256 'native_deps/ktx/dist-windows/ktx-windows-x64.zip').Hash.ToLowerInvariant()
-          $data.components | Add-Member -Force -NotePropertyName ktx -NotePropertyValue ([PSCustomObject]@{
-            version = $env:KTX_VERSION
-            releaseRevision = 1
-            architecture = 'x64'
-            bundleSha256 = $ktxSha
-            sourceRelease = "https://github.com/KhronosGroup/KTX-Software/releases/tag/v$env:KTX_VERSION"
-          })
-          if (-not $data.components.PSObject.Properties['onnxruntime']) {
-            $ortObj = [PSCustomObject]@{
-              version = '1.23.2'
+          if ($env:BUILD_IMAGEMAGICK -eq 'true') {
+            $item = $data.components.imagemagick
+            $sha = (Get-FileHash -Algorithm SHA256 "native_deps/imagemagick/dist-windows/imagemagick-$($item.version)-windows-x64.zip").Hash.ToLowerInvariant()
+            $item.bundleSha256 = $sha
+            $item.sourceRelease = "imagemagick-windows-$($item.version)-xfilesuite.$($item.releaseRevision)"
+            $item | Add-Member -Force -NotePropertyName recipeSha256 -NotePropertyValue $env:RECIPE_IMAGEMAGICK
+          }
+          if ($env:BUILD_MEDIA_RUNTIME -eq 'true') {
+            $item = $data.components.mediaRuntime
+            $archive = Get-ChildItem "native_deps/media_runtime/dist/media-runtime-windows-*.tar.gz" | Select-Object -First 1
+            $sha = (Get-FileHash -Algorithm SHA256 $archive.FullName).Hash.ToLowerInvariant()
+            $item.bundleSha256 = $sha
+            $item.sourceRelease = "media-runtime-windows-$($item.version)-xfilesuite.$($item.releaseRevision)"
+            $item | Add-Member -Force -NotePropertyName recipeSha256 -NotePropertyValue $env:RECIPE_MEDIA_RUNTIME
+          }
+          if ($env:BUILD_OXIPNG -eq 'true') {
+            $item = $data.components.oxipng
+            $archive = "native_deps/oxipng/dist-windows/oxipng-$($item.version)-windows-x64.zip"
+            $sha = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+            $item.bundleSha256 = $sha
+            $item.sourceRelease = "https://github.com/oxipng/oxipng/releases/tag/v$($item.version)"
+            $item | Add-Member -Force -NotePropertyName recipeSha256 -NotePropertyValue $env:RECIPE_OXIPNG
+          }
+          if ($env:BUILD_RESVG -eq 'true') {
+            $resvgSha = (Get-FileHash -Algorithm SHA256 'native_deps/resvg/dist-windows/resvg-windows-x64.zip').Hash.ToLowerInvariant()
+            $data.components | Add-Member -Force -NotePropertyName resvg -NotePropertyValue ([PSCustomObject]@{
+              version = $env:RESVG_VERSION
               releaseRevision = 1
               architecture = 'x64'
-              bundleSha256 = ''
-              sourceRelease = ''
-            }
-            $data.components | Add-Member -NotePropertyName 'onnxruntime' -NotePropertyValue $ortObj
+              bundleSha256 = $resvgSha
+              sourceRelease = "https://github.com/linebender/resvg/releases/tag/v$env:RESVG_VERSION"
+              recipeSha256 = $env:RECIPE_RESVG
+            })
           }
-          $item = $data.components.onnxruntime
-          $archive = "native_deps/onnxruntime/dist-windows/onnxruntime-$($item.version)-windows-x64.zip"
-          $sha = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
-          $item.bundleSha256 = $sha
-          $item.sourceRelease = "https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/$($item.version)"
+          if ($env:BUILD_KTX -eq 'true') {
+            $ktxSha = (Get-FileHash -Algorithm SHA256 'native_deps/ktx/dist-windows/ktx-windows-x64.zip').Hash.ToLowerInvariant()
+            $data.components | Add-Member -Force -NotePropertyName ktx -NotePropertyValue ([PSCustomObject]@{
+              version = $env:KTX_VERSION
+              releaseRevision = 1
+              architecture = 'x64'
+              bundleSha256 = $ktxSha
+              sourceRelease = "https://github.com/KhronosGroup/KTX-Software/releases/tag/v$env:KTX_VERSION"
+              recipeSha256 = $env:RECIPE_KTX
+            })
+          }
+          if ($env:BUILD_ONNXRUNTIME -eq 'true') {
+            if (-not $data.components.PSObject.Properties['onnxruntime']) {
+              $ortObj = [PSCustomObject]@{
+                version = '1.23.2'
+                releaseRevision = 1
+                architecture = 'x64'
+                bundleSha256 = ''
+                sourceRelease = ''
+              }
+              $data.components | Add-Member -NotePropertyName 'onnxruntime' -NotePropertyValue $ortObj
+            }
+            $item = $data.components.onnxruntime
+            $archive = "native_deps/onnxruntime/dist-windows/onnxruntime-$($item.version)-windows-x64.zip"
+            $sha = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+            $item.bundleSha256 = $sha
+            $item.sourceRelease = "https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/$($item.version)"
+            $item | Add-Member -Force -NotePropertyName recipeSha256 -NotePropertyValue $env:RECIPE_ONNXRUNTIME
+          }
           $data | ConvertTo-Json -Depth 8 | Set-Content $path
           Get-Content $path -Raw | ConvertFrom-Json | Out-Null
       - name: Publish Windows source, notices and build records on GitHub
+        if: ${{ steps.plan.outputs.any_built == 'true' }}
         shell: pwsh
+        env:
+          BUILD_IMAGEMAGICK: ${{ steps.plan.outputs.imagemagick }}
+          BUILD_MEDIA_RUNTIME: ${{ steps.plan.outputs.mediaRuntime }}
         run: |
           $releaseRepo = 'XFileSuite/XFileSuite'
           function Publish-Source($release, $archive) {
@@ -563,36 +822,63 @@ jobs:
           }
           }
           $manifest = Get-Content native_deps/manifests/windows.json -Raw | ConvertFrom-Json
-          Publish-Source $manifest.components.imagemagick.sourceRelease (Get-ChildItem native_deps/imagemagick/dist-windows/xfilesuite-*-source.tar.gz | Select-Object -First 1).FullName
-          Publish-Source $manifest.components.mediaRuntime.sourceRelease (Get-ChildItem native_deps/media_runtime/dist/xfilesuite-media-runtime-windows-*-source.tar.gz | Select-Object -First 1).FullName
+          if ($env:BUILD_IMAGEMAGICK -eq 'true') {
+            Publish-Source $manifest.components.imagemagick.sourceRelease (Get-ChildItem native_deps/imagemagick/dist-windows/xfilesuite-*-source.tar.gz | Select-Object -First 1).FullName
+          }
+          if ($env:BUILD_MEDIA_RUNTIME -eq 'true') {
+            Publish-Source $manifest.components.mediaRuntime.sourceRelease (Get-ChildItem native_deps/media_runtime/dist/xfilesuite-media-runtime-windows-*-source.tar.gz | Select-Object -First 1).FullName
+          }
       - name: Publish private Windows runtime packages
+        if: ${{ steps.plan.outputs.any_built == 'true' }}
         shell: pwsh
+        env:
+          BUILD_IMAGEMAGICK: ${{ steps.plan.outputs.imagemagick }}
+          BUILD_MEDIA_RUNTIME: ${{ steps.plan.outputs.mediaRuntime }}
+          BUILD_OXIPNG: ${{ steps.plan.outputs.oxipng }}
+          BUILD_RESVG: ${{ steps.plan.outputs.resvg }}
+          BUILD_KTX: ${{ steps.plan.outputs.ktx }}
+          BUILD_ONNXRUNTIME: ${{ steps.plan.outputs.onnxruntime }}
         run: |
           $manifest = Get-Content native_deps/manifests/windows.json -Raw | ConvertFrom-Json
-          ruby native_deps/publish-release-asset.rb windows imagemagick package "native_deps/imagemagick/dist-windows/imagemagick-$($manifest.components.imagemagick.version)-windows-x64.zip"
-          if ($LASTEXITCODE -ne 0) { throw "Unable to publish the Windows runtime package" }
-          $archive = Get-ChildItem "native_deps/media_runtime/dist/media-runtime-windows-*.tar.gz" | Select-Object -First 1
-          ruby native_deps/publish-release-asset.rb windows mediaRuntime package $archive.FullName
-          if ($LASTEXITCODE -ne 0) { throw "Unable to publish the Windows runtime package" }
-          ruby native_deps/publish-release-asset.rb windows oxipng package "native_deps/oxipng/dist-windows/oxipng-$($manifest.components.oxipng.version)-windows-x64.zip"
-          if ($LASTEXITCODE -ne 0) { throw "Unable to publish the Windows runtime package" }
-          ruby native_deps/publish-release-asset.rb windows resvg package native_deps/resvg/dist-windows/resvg-windows-x64.zip
-          if ($LASTEXITCODE -ne 0) { throw 'Unable to publish the Windows resvg package' }
-          ruby native_deps/publish-release-asset.rb windows ktx package native_deps/ktx/dist-windows/ktx-windows-x64.zip
-          if ($LASTEXITCODE -ne 0) { throw 'Unable to publish the Windows ktx package' }
-          ruby native_deps/publish-release-asset.rb windows onnxruntime package "native_deps/onnxruntime/dist-windows/onnxruntime-$($manifest.components.onnxruntime.version)-windows-x64.zip"
-          if ($LASTEXITCODE -ne 0) { throw "Unable to publish the Windows runtime package" }
+          if ($env:BUILD_IMAGEMAGICK -eq 'true') {
+            ruby native_deps/publish-release-asset.rb windows imagemagick package "native_deps/imagemagick/dist-windows/imagemagick-$($manifest.components.imagemagick.version)-windows-x64.zip"
+            if ($LASTEXITCODE -ne 0) { throw "Unable to publish the Windows runtime package" }
+          }
+          if ($env:BUILD_MEDIA_RUNTIME -eq 'true') {
+            $archive = Get-ChildItem "native_deps/media_runtime/dist/media-runtime-windows-*.tar.gz" | Select-Object -First 1
+            ruby native_deps/publish-release-asset.rb windows mediaRuntime package $archive.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Unable to publish the Windows runtime package" }
+          }
+          if ($env:BUILD_OXIPNG -eq 'true') {
+            ruby native_deps/publish-release-asset.rb windows oxipng package "native_deps/oxipng/dist-windows/oxipng-$($manifest.components.oxipng.version)-windows-x64.zip"
+            if ($LASTEXITCODE -ne 0) { throw "Unable to publish the Windows runtime package" }
+          }
+          if ($env:BUILD_RESVG -eq 'true') {
+            ruby native_deps/publish-release-asset.rb windows resvg package native_deps/resvg/dist-windows/resvg-windows-x64.zip
+            if ($LASTEXITCODE -ne 0) { throw 'Unable to publish the Windows resvg package' }
+          }
+          if ($env:BUILD_KTX -eq 'true') {
+            ruby native_deps/publish-release-asset.rb windows ktx package native_deps/ktx/dist-windows/ktx-windows-x64.zip
+            if ($LASTEXITCODE -ne 0) { throw 'Unable to publish the Windows ktx package' }
+          }
+          if ($env:BUILD_ONNXRUNTIME -eq 'true') {
+            ruby native_deps/publish-release-asset.rb windows onnxruntime package "native_deps/onnxruntime/dist-windows/onnxruntime-$($manifest.components.onnxruntime.version)-windows-x64.zip"
+            if ($LASTEXITCODE -ne 0) { throw "Unable to publish the Windows runtime package" }
+          }
       - name: Generate Windows SBOM
+        if: ${{ steps.plan.outputs.any_built == 'true' }}
         shell: pwsh
         run: |
           ruby native_deps/generate-sbom.rb native_deps/manifests/windows.json native_deps/sbom-windows.json
           if ($LASTEXITCODE -ne 0) { throw 'Unable to generate the Windows SBOM' }
       - name: Publish Windows SBOM
+        if: ${{ steps.plan.outputs.any_built == 'true' }}
         shell: pwsh
         run: |
           ruby native_deps/publish-release-asset.rb windows - metadata native_deps/sbom-windows.json
           if ($LASTEXITCODE -ne 0) { throw "Unable to publish the Windows SBOM" }
       - name: Commit and mirror the Windows manifest
+        if: ${{ steps.plan.outputs.any_built == 'true' }}
         shell: pwsh
         run: |
           git config user.name 'xfilesuite-release-bot'; git config user.email 'release-bot@xfilesuite.com'
@@ -668,7 +954,7 @@ jobs:
 
   mark-complete-batch:
     needs: [prepare-batch, publish-ios, publish-macos, publish-windows]
-    if: ${{ inputs.platform == 'all' }}
+    if: ${{ inputs.platform == 'all' && inputs.component == 'all' }}
     runs-on: ubuntu-latest
     permissions: {}
     env:
@@ -676,4 +962,9 @@ jobs:
       RELEASE_BATCH: ${{ needs.prepare-batch.outputs.release-batch }}
     steps:
       - name: Mark the complete dependency batch as latest
-        run: gh release edit "deps-$RELEASE_BATCH" --repo XFileSuite/XFileSuiteNativeDepsPackages --latest
+        run: |
+          if gh release view "deps-$RELEASE_BATCH" --repo XFileSuite/XFileSuiteNativeDepsPackages >/dev/null 2>&1; then
+            gh release edit "deps-$RELEASE_BATCH" --repo XFileSuite/XFileSuiteNativeDepsPackages --latest
+          else
+            echo "No new runtime assets were published in batch deps-$RELEASE_BATCH; keeping existing latest release."
+          fi
