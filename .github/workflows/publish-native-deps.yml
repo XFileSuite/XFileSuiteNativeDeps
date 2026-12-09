@@ -80,15 +80,22 @@ jobs:
           path: |
             ~/Library/Caches/Homebrew
             ~/Library/Caches/pip
-          key: ios-brew-${{ hashFiles('native_deps/ios/build.py') }}
-          restore-keys: ios-brew-
+          key: ios-brew-v2-${{ hashFiles('native_deps/ios/build.py') }}
+          restore-keys: ios-brew-v2-
       - name: Install build tools
         if: ${{ steps.plan.outputs.iosRuntime == 'true' }}
         run: |
-          brew install autoconf automake libtool cmake ninja pkg-config
+          brew install autoconf automake libtool cmake ninja pkg-config ccache
           python3 -m venv "$RUNNER_TEMP/ios-build-tools"
           "$RUNNER_TEMP/ios-build-tools/bin/pip" install 'meson==1.11.2'
           echo "$RUNNER_TEMP/ios-build-tools/bin" >> "$GITHUB_PATH"
+      - name: Cache iOS ccache
+        if: ${{ steps.plan.outputs.iosRuntime == 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: .cache/ccache/ios
+          key: ios-ccache-v1-${{ hashFiles('native_deps/ios/build.py', 'native_deps/ios/sources.lock.json') }}
+          restore-keys: ios-ccache-v1-
       - name: Cache iOS source downloads
         if: ${{ steps.plan.outputs.iosRuntime == 'true' }}
         uses: actions/cache@v4
@@ -104,13 +111,18 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: ios-cargo-${{ hashFiles('native_deps/oxipng/ffi/Cargo.lock', 'native_deps/ios/sources.lock.json') }}
-          restore-keys: ios-cargo-
+            native_deps/ios/work/rust-target
+          key: ios-cargo-v2-${{ hashFiles('native_deps/oxipng/ffi/Cargo.lock', 'native_deps/ios/sources.lock.json') }}
+          restore-keys: ios-cargo-v2-
       - name: Check build guardrails
         if: ${{ steps.plan.outputs.iosRuntime == 'true' }}
         run: python3 -m unittest discover -s native_deps/ios/tests -p 'test_*.py'
       - name: Build device and simulator libraries
         if: ${{ steps.plan.outputs.iosRuntime == 'true' }}
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.cache/ccache/ios
+          CCACHE_MAXSIZE: 2G
+          CCACHE_SLOPPINESS: time_macros
         run: |
           set -o pipefail
           python3 native_deps/ios/build.py > "$RUNNER_TEMP/native-build.log" 2>&1
@@ -257,12 +269,12 @@ jobs:
           path: |
             ~/Library/Caches/Homebrew
             ~/Library/Caches/pip
-          key: macos-brew-meson-1.3.2
-          restore-keys: macos-brew-
+          key: macos-brew-v2-meson-1.3.2
+          restore-keys: macos-brew-v2-
       - name: Install native build tools
         if: ${{ steps.plan.outputs.need_brew == 'true' }}
         run: |
-          brew install autoconf automake libtool cmake ninja nasm pkg-config
+          brew install autoconf automake libtool cmake ninja nasm pkg-config ccache pigz
           python3 -m venv "$RUNNER_TEMP/media-build-tools"
           "$RUNNER_TEMP/media-build-tools/bin/pip" install "meson==1.3.2"
           echo "$RUNNER_TEMP/media-build-tools/bin" >> "$GITHUB_PATH"
@@ -273,6 +285,13 @@ jobs:
             sudo /usr/sbin/softwareupdate --install-rosetta --agree-to-license
           fi
           arch -x86_64 /usr/bin/true
+      - name: Cache macOS ccache
+        if: ${{ steps.plan.outputs.need_brew == 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: .cache/ccache/macos
+          key: macos-ccache-v1-${{ hashFiles('native_deps/media_runtime/build-macos.sh', 'native_deps/ffmpeg/build.sh', 'native_deps/imagemagick/build-macos.sh', 'native_deps/ktx/build-macos.sh') }}
+          restore-keys: macos-ccache-v1-
       - name: Cache macOS source downloads
         if: ${{ steps.plan.outputs.any_built == 'true' }}
         uses: actions/cache@v4
@@ -284,8 +303,8 @@ jobs:
             native_deps/imagemagick/work/downloads
             native_deps/ktx/work/downloads
             native_deps/onnxruntime/work/downloads
-          key: macos-downloads-${{ hashFiles('native_deps/manifests/macos.json', 'native_deps/ktx/build-macos.sh', 'native_deps/imagemagick/build-macos.sh', 'native_deps/media_runtime/build-macos.sh') }}
-          restore-keys: macos-downloads-
+          key: macos-downloads-v2-${{ hashFiles('native_deps/ktx/build-macos.sh', 'native_deps/imagemagick/build-macos.sh', 'native_deps/media_runtime/build-macos.sh', 'native_deps/ffmpeg/build.sh', 'native_deps/onnxruntime/build-macos.sh') }}
+          restore-keys: macos-downloads-v2-
       - name: Cache Cargo crates for macOS
         if: ${{ steps.plan.outputs.need_rust == 'true' }}
         uses: actions/cache@v4
@@ -295,13 +314,21 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             native_deps/oxipng/work/ffi/target
-          key: macos-cargo-${{ hashFiles('native_deps/oxipng/ffi/Cargo.lock', 'native_deps/manifests/macos.json') }}
-          restore-keys: macos-cargo-
+          key: macos-cargo-v2-${{ hashFiles('native_deps/oxipng/ffi/Cargo.lock', 'native_deps/resvg/build-macos.sh') }}
+          restore-keys: macos-cargo-v2-
       - name: Build shared media runtime
         if: ${{ steps.plan.outputs.mediaRuntime == 'true' }}
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.cache/ccache/macos
+          CCACHE_MAXSIZE: 2G
+          CCACHE_SLOPPINESS: time_macros
         run: native_deps/media_runtime/build-macos.sh > "$RUNNER_TEMP/native-build.log" 2>&1
       - name: Build ImageMagick
         if: ${{ steps.plan.outputs.imagemagick == 'true' }}
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.cache/ccache/macos
+          CCACHE_MAXSIZE: 2G
+          CCACHE_SLOPPINESS: time_macros
         run: |
           set -o pipefail
           native_deps/imagemagick/build-macos.sh > "$RUNNER_TEMP/native-build.log" 2>&1
@@ -313,6 +340,10 @@ jobs:
         run: native_deps/oxipng/build-macos.sh > "$RUNNER_TEMP/native-build.log" 2>&1
       - name: Build KTX
         if: ${{ steps.plan.outputs.ktx == 'true' }}
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.cache/ccache/macos
+          CCACHE_MAXSIZE: 2G
+          CCACHE_SLOPPINESS: time_macros
         run: native_deps/ktx/build-macos.sh > "$RUNNER_TEMP/native-build.log" 2>&1
       - name: Build ONNX Runtime
         if: ${{ steps.plan.outputs.onnxruntime == 'true' }}
@@ -708,8 +739,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cache/ccache/windows
-          key: windows-ccache-${{ hashFiles('native_deps/media_runtime/**', 'native_deps/imagemagick/**') }}
-          restore-keys: windows-ccache-
+          key: windows-ccache-v2-${{ hashFiles('native_deps/media_runtime/build-windows.sh', 'native_deps/ffmpeg/build-windows.sh', 'native_deps/imagemagick/build-windows.sh') }}
+          restore-keys: windows-ccache-v2-
       - name: Cache Windows ImageMagick delegates
         if: ${{ steps.plan.outputs.imagemagick == 'true' }}
         uses: actions/cache@v4
@@ -728,8 +759,8 @@ jobs:
             native_deps/imagemagick/work-windows/downloads
             native_deps/ktx/work/downloads
             native_deps/onnxruntime/work/downloads
-          key: windows-downloads-${{ hashFiles('native_deps/manifests/windows.json', 'native_deps/manifests/macos.json', 'native_deps/ktx/build-windows.ps1', 'native_deps/imagemagick/build-windows.sh') }}
-          restore-keys: windows-downloads-
+          key: windows-downloads-v2-${{ hashFiles('native_deps/ktx/build-windows.ps1', 'native_deps/imagemagick/build-windows.sh', 'native_deps/media_runtime/build-windows.sh', 'native_deps/ffmpeg/build-windows.sh', 'native_deps/onnxruntime/build-windows.ps1') }}
+          restore-keys: windows-downloads-v2-
       - name: Cache Cargo crates for Windows
         if: ${{ steps.plan.outputs.need_rust == 'true' }}
         uses: actions/cache@v4
@@ -739,14 +770,16 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             native_deps/oxipng/work/ffi-windows/target
-          key: windows-cargo-${{ hashFiles('native_deps/oxipng/ffi/Cargo.lock', 'native_deps/manifests/macos.json') }}
-          restore-keys: windows-cargo-
+          key: windows-cargo-v2-${{ hashFiles('native_deps/oxipng/ffi/Cargo.lock', 'native_deps/resvg/build-windows.ps1') }}
+          restore-keys: windows-cargo-v2-
       - name: Build shared media runtime for Windows x64
         if: ${{ steps.plan.outputs.mediaRuntime == 'true' }}
         shell: msys2 {0}
         env:
           GH_TOKEN: ${{ secrets.FILEPEEK_REPO_TOKEN }}
           CCACHE_DIR: ${{ github.workspace }}/.cache/ccache/windows
+          CCACHE_MAXSIZE: 2G
+          CCACHE_SLOPPINESS: time_macros
         run: |
           set -o pipefail
           native_deps/media_runtime/build-windows.sh > "$RUNNER_TEMP/native-build.log" 2>&1
@@ -754,6 +787,10 @@ jobs:
       - name: Build the complete ImageMagick Windows runtime with LibRaw
         if: ${{ steps.plan.outputs.imagemagick == 'true' }}
         shell: msys2 {0}
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.cache/ccache/windows
+          CCACHE_MAXSIZE: 2G
+          CCACHE_SLOPPINESS: time_macros
         run: native_deps/imagemagick/build-windows.sh > "$RUNNER_TEMP/native-build.log" 2>&1
       - name: Set up Rust for Oxipng FFI (Windows)
         if: ${{ steps.plan.outputs.need_rust == 'true' }}
