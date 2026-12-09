@@ -200,6 +200,8 @@ jobs:
         run: native_deps/resvg/build-macos.sh > "$RUNNER_TEMP/native-build.log" 2>&1
       - name: Build Oxipng
         run: native_deps/oxipng/build-macos.sh > "$RUNNER_TEMP/native-build.log" 2>&1
+      - name: Build KTX
+        run: native_deps/ktx/build-macos.sh > "$RUNNER_TEMP/native-build.log" 2>&1
       - name: Build ONNX Runtime
         run: native_deps/onnxruntime/build-macos.sh > "$RUNNER_TEMP/native-build.log" 2>&1
       - name: Create corresponding-source archives
@@ -238,6 +240,16 @@ jobs:
             symbol_sha = `shasum -a 256 native_deps/oxipng/dist/oxipng-macos-universal.symbols.tar.gz`.split.first
             item["symbolsSha256"] = symbol_sha
             item["sourceRelease"] = "https://github.com/oxipng/oxipng/releases/tag/v#{item["version"]}"
+            item = data["components"]["ktx"] ||= {
+              "version" => "4.4.2",
+              "releaseRevision" => 1,
+              "architecture" => "universal"
+            }
+            sha = `shasum -a 256 native_deps/ktx/dist/ktx-macos-universal.tar.gz`.split.first
+            item["bundleSha256"] = sha
+            symbol_sha = `shasum -a 256 native_deps/ktx/dist/ktx-macos-universal.symbols.tar.gz`.split.first
+            item["symbolsSha256"] = symbol_sha
+            item["sourceRelease"] = "https://github.com/KhronosGroup/KTX-Software/releases/tag/v#{item["version"]}"
             item = data["components"]["onnxruntime"] ||= {
               "version" => "1.23.2",
               "releaseRevision" => 1,
@@ -290,12 +302,14 @@ jobs:
           publish_symbols imagemagick native_deps/imagemagick/dist/imagemagick-macos-universal.symbols.tar.gz
           publish_symbols resvg native_deps/resvg/dist/resvg-macos-universal.symbols.tar.gz
           publish_symbols oxipng native_deps/oxipng/dist/oxipng-macos-universal.symbols.tar.gz
+          publish_symbols ktx native_deps/ktx/dist/ktx-macos-universal.symbols.tar.gz
           publish_symbols mediaRuntime "$(find native_deps/media_runtime/dist -name 'media-runtime-*.symbols.tar.gz' -maxdepth 1 -print -quit)"
       - name: Publish private macOS runtime packages
         run: |
           ruby native_deps/publish-release-asset.rb macos imagemagick package native_deps/imagemagick/dist/imagemagick-macos-universal.tar.gz
           ruby native_deps/publish-release-asset.rb macos resvg package native_deps/resvg/dist/resvg-macos-universal
           ruby native_deps/publish-release-asset.rb macos oxipng package native_deps/oxipng/dist/oxipng-macos-universal.tar.gz
+          ruby native_deps/publish-release-asset.rb macos ktx package native_deps/ktx/dist/ktx-macos-universal.tar.gz
           ruby native_deps/publish-release-asset.rb macos onnxruntime package native_deps/onnxruntime/dist/onnxruntime-macos-universal.tar.gz
           media_release="$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "mediaRuntime", "sourceRelease")')"
           media_archive="native_deps/media_runtime/dist/$media_release.tar.gz"
@@ -414,6 +428,8 @@ jobs:
           $manifest = Get-Content native_deps/manifests/windows.json -Raw | ConvertFrom-Json
           $macos = Get-Content native_deps/manifests/macos.json -Raw | ConvertFrom-Json
           "RESVG_VERSION=$($macos.components.resvg.version)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          $ktxVersion = if ($macos.components.PSObject.Properties['ktx'] -and $macos.components.ktx.version) { $macos.components.ktx.version } else { '4.4.2' }
+          "KTX_VERSION=$ktxVersion" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           $ffmpegVersion = $manifest.components.mediaRuntime.version -replace '-mpv-.*$', ''
           "FFMPEG_VERSION=$ffmpegVersion" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           "IMAGEMAGICK_VERSION=$($manifest.components.imagemagick.version)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
@@ -458,6 +474,9 @@ jobs:
       - name: Build resvg for Windows x64
         shell: pwsh
         run: native_deps/resvg/build-windows.ps1 -Version $env:RESVG_VERSION *> "$env:RUNNER_TEMP/native-build.log"
+      - name: Build KTX for Windows x64
+        shell: pwsh
+        run: native_deps/ktx/build-windows.ps1 -Version $env:KTX_VERSION *> "$env:RUNNER_TEMP/native-build.log"
       - name: Build ONNX Runtime for Windows x64
         shell: pwsh
         run: native_deps/onnxruntime/build-windows.ps1 *> "$env:RUNNER_TEMP/native-build.log"
@@ -498,6 +517,14 @@ jobs:
             architecture = 'x64'
             bundleSha256 = $resvgSha
             sourceRelease = "https://github.com/linebender/resvg/releases/tag/v$env:RESVG_VERSION"
+          })
+          $ktxSha = (Get-FileHash -Algorithm SHA256 'native_deps/ktx/dist-windows/ktx-windows-x64.zip').Hash.ToLowerInvariant()
+          $data.components | Add-Member -Force -NotePropertyName ktx -NotePropertyValue ([PSCustomObject]@{
+            version = $env:KTX_VERSION
+            releaseRevision = 1
+            architecture = 'x64'
+            bundleSha256 = $ktxSha
+            sourceRelease = "https://github.com/KhronosGroup/KTX-Software/releases/tag/v$env:KTX_VERSION"
           })
           if (-not $data.components.PSObject.Properties['onnxruntime']) {
             $ortObj = [PSCustomObject]@{
@@ -551,6 +578,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Unable to publish the Windows runtime package" }
           ruby native_deps/publish-release-asset.rb windows resvg package native_deps/resvg/dist-windows/resvg-windows-x64.zip
           if ($LASTEXITCODE -ne 0) { throw 'Unable to publish the Windows resvg package' }
+          ruby native_deps/publish-release-asset.rb windows ktx package native_deps/ktx/dist-windows/ktx-windows-x64.zip
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to publish the Windows ktx package' }
           ruby native_deps/publish-release-asset.rb windows onnxruntime package "native_deps/onnxruntime/dist-windows/onnxruntime-$($manifest.components.onnxruntime.version)-windows-x64.zip"
           if ($LASTEXITCODE -ne 0) { throw "Unable to publish the Windows runtime package" }
       - name: Generate Windows SBOM
