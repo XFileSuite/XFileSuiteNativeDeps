@@ -9,7 +9,7 @@ on:
         options: [all, macos, windows, ios]
         default: all
       component:
-        description: Component to build (all skips unchanged verified components)
+        description: Component to rebuild (unchanged verified components are reused into the new batch)
         type: choice
         options: [all, mediaRuntime, imagemagick, resvg, oxipng, ktx, onnxruntime, iosRuntime]
         default: all
@@ -73,6 +73,15 @@ jobs:
         with:
           toolchain: '1.98.1'
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - name: Cache Homebrew and pip for iOS
+        if: ${{ steps.plan.outputs.iosRuntime == 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/Homebrew
+            ~/Library/Caches/pip
+          key: ios-brew-${{ hashFiles('native_deps/ios/build.py') }}
+          restore-keys: ios-brew-
       - name: Install build tools
         if: ${{ steps.plan.outputs.iosRuntime == 'true' }}
         run: |
@@ -133,8 +142,15 @@ jobs:
           gh release upload "$release" native_deps/ios/dist/xfilesuite-ios-source.tar.gz* native_deps/sbom-ios.json --repo XFileSuite/XFileSuite --clobber
           ruby native_deps/publish-release-asset.rb ios iosRuntime package native_deps/ios/dist/xfilesuite-ios.tar.gz
           ruby native_deps/publish-release-asset.rb ios - metadata native_deps/sbom-ios.json
+      - name: Reuse unchanged iOS runtime and SBOM into current batch
+        if: ${{ steps.plan.outputs.reuse_iosRuntime == 'true' }}
+        run: |
+          test -s native_deps/sbom-ios.json
+          ruby native_deps/reuse-release-asset.rb ios iosRuntime package
+          ruby native_deps/publish-release-asset.rb ios - metadata native_deps/sbom-ios.json
+      - name: Verify complete iOS batch release
+        run: ruby native_deps/verify-batch-release.rb ios "$NATIVE_DEPS_RELEASE_BATCH"
       - name: Publish iOS manifests
-        if: ${{ steps.plan.outputs.iosRuntime == 'true' }}
         run: |
           # Retry manifest-only pushes when desktop publication updates main concurrently.
           push_manifest() {
@@ -231,10 +247,18 @@ jobs:
           go-version: stable
           cache: false
       - name: Validate release credentials
-        if: ${{ steps.plan.outputs.any_built == 'true' }}
         run: |
           test -n "$SOURCE_WRITE_TOKEN"
           test -n "$NATIVE_DEPS_PACKAGES_WRITE_TOKEN"
+      - name: Cache Homebrew and pip for macOS
+        if: ${{ steps.plan.outputs.need_brew == 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/Homebrew
+            ~/Library/Caches/pip
+          key: macos-brew-meson-1.3.2
+          restore-keys: macos-brew-
       - name: Install native build tools
         if: ${{ steps.plan.outputs.need_brew == 'true' }}
         run: |
@@ -254,7 +278,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            native_deps/media_runtime/work/ffmpeg/downloads
+            native_deps/media_runtime/work/ffmpeg/*.tar.gz
+            native_deps/media_runtime/work/ffmpeg/*.tar.xz
             native_deps/media_runtime/work/libmpv-darwin-build/build/intermediate/downloads
             native_deps/imagemagick/work/downloads
             native_deps/ktx/work/downloads
@@ -269,6 +294,7 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
+            native_deps/oxipng/work/ffi/target
           key: macos-cargo-${{ hashFiles('native_deps/oxipng/ffi/Cargo.lock', 'native_deps/manifests/macos.json') }}
           restore-keys: macos-cargo-
       - name: Build shared media runtime
@@ -292,7 +318,7 @@ jobs:
         if: ${{ steps.plan.outputs.onnxruntime == 'true' }}
         run: native_deps/onnxruntime/build-macos.sh > "$RUNNER_TEMP/native-build.log" 2>&1
       - name: Create corresponding-source archives
-        if: ${{ steps.plan.outputs.any_built == 'true' }}
+        if: ${{ steps.plan.outputs.imagemagick == 'true' || steps.plan.outputs.resvg == 'true' || steps.plan.outputs.mediaRuntime == 'true' }}
         env:
           BUILD_IMAGEMAGICK: ${{ steps.plan.outputs.imagemagick }}
           BUILD_RESVG: ${{ steps.plan.outputs.resvg }}
@@ -407,11 +433,8 @@ jobs:
             end
             File.write(path, JSON.pretty_generate(data) + "\n")
           '
-      - name: Generate macOS SBOM
-        if: ${{ steps.plan.outputs.any_built == 'true' }}
-        run: ruby native_deps/generate-sbom.rb native_deps/manifests/macos.json native_deps/sbom-macos.json
       - name: Publish corresponding source on GitHub
-        if: ${{ steps.plan.outputs.any_built == 'true' }}
+        if: ${{ steps.plan.outputs.imagemagick == 'true' || steps.plan.outputs.resvg == 'true' || steps.plan.outputs.mediaRuntime == 'true' }}
         env:
           BUILD_IMAGEMAGICK: ${{ steps.plan.outputs.imagemagick }}
           BUILD_RESVG: ${{ steps.plan.outputs.resvg }}
@@ -448,12 +471,21 @@ jobs:
           publish_symbols() {
             ruby native_deps/publish-release-asset.rb macos "$1" symbols "$2"
           }
-          [ "$BUILD_IMAGEMAGICK" = "true" ] && publish_symbols imagemagick native_deps/imagemagick/dist/imagemagick-macos-universal.symbols.tar.gz
-          [ "$BUILD_RESVG" = "true" ] && publish_symbols resvg native_deps/resvg/dist/resvg-macos-universal.symbols.tar.gz
-          [ "$BUILD_OXIPNG" = "true" ] && publish_symbols oxipng native_deps/oxipng/dist/oxipng-macos-universal.symbols.tar.gz
-          [ "$BUILD_KTX" = "true" ] && publish_symbols ktx native_deps/ktx/dist/ktx-macos-universal.symbols.tar.gz
-          [ "$BUILD_MEDIA_RUNTIME" = "true" ] && publish_symbols mediaRuntime "$(find native_deps/media_runtime/dist -name 'media-runtime-*.symbols.tar.gz' -maxdepth 1 -print -quit)"
-          true
+          if [ "$BUILD_IMAGEMAGICK" = "true" ]; then
+            publish_symbols imagemagick native_deps/imagemagick/dist/imagemagick-macos-universal.symbols.tar.gz
+          fi
+          if [ "$BUILD_RESVG" = "true" ]; then
+            publish_symbols resvg native_deps/resvg/dist/resvg-macos-universal.symbols.tar.gz
+          fi
+          if [ "$BUILD_OXIPNG" = "true" ]; then
+            publish_symbols oxipng native_deps/oxipng/dist/oxipng-macos-universal.symbols.tar.gz
+          fi
+          if [ "$BUILD_KTX" = "true" ]; then
+            publish_symbols ktx native_deps/ktx/dist/ktx-macos-universal.symbols.tar.gz
+          fi
+          if [ "$BUILD_MEDIA_RUNTIME" = "true" ]; then
+            publish_symbols mediaRuntime "$(find native_deps/media_runtime/dist -name 'media-runtime-*.symbols.tar.gz' -maxdepth 1 -print -quit)"
+          fi
       - name: Publish private macOS runtime packages
         if: ${{ steps.plan.outputs.any_built == 'true' }}
         env:
@@ -464,11 +496,21 @@ jobs:
           BUILD_ONNXRUNTIME: ${{ steps.plan.outputs.onnxruntime }}
           BUILD_MEDIA_RUNTIME: ${{ steps.plan.outputs.mediaRuntime }}
         run: |
-          [ "$BUILD_IMAGEMAGICK" = "true" ] && ruby native_deps/publish-release-asset.rb macos imagemagick package native_deps/imagemagick/dist/imagemagick-macos-universal.tar.gz
-          [ "$BUILD_RESVG" = "true" ] && ruby native_deps/publish-release-asset.rb macos resvg package native_deps/resvg/dist/resvg-macos-universal
-          [ "$BUILD_OXIPNG" = "true" ] && ruby native_deps/publish-release-asset.rb macos oxipng package native_deps/oxipng/dist/oxipng-macos-universal.tar.gz
-          [ "$BUILD_KTX" = "true" ] && ruby native_deps/publish-release-asset.rb macos ktx package native_deps/ktx/dist/ktx-macos-universal.tar.gz
-          [ "$BUILD_ONNXRUNTIME" = "true" ] && ruby native_deps/publish-release-asset.rb macos onnxruntime package native_deps/onnxruntime/dist/onnxruntime-macos-universal.tar.gz
+          if [ "$BUILD_IMAGEMAGICK" = "true" ]; then
+            ruby native_deps/publish-release-asset.rb macos imagemagick package native_deps/imagemagick/dist/imagemagick-macos-universal.tar.gz
+          fi
+          if [ "$BUILD_RESVG" = "true" ]; then
+            ruby native_deps/publish-release-asset.rb macos resvg package native_deps/resvg/dist/resvg-macos-universal
+          fi
+          if [ "$BUILD_OXIPNG" = "true" ]; then
+            ruby native_deps/publish-release-asset.rb macos oxipng package native_deps/oxipng/dist/oxipng-macos-universal.tar.gz
+          fi
+          if [ "$BUILD_KTX" = "true" ]; then
+            ruby native_deps/publish-release-asset.rb macos ktx package native_deps/ktx/dist/ktx-macos-universal.tar.gz
+          fi
+          if [ "$BUILD_ONNXRUNTIME" = "true" ]; then
+            ruby native_deps/publish-release-asset.rb macos onnxruntime package native_deps/onnxruntime/dist/onnxruntime-macos-universal.tar.gz
+          fi
           if [ "$BUILD_MEDIA_RUNTIME" = "true" ]; then
             media_release="$(ruby -rjson -e 'puts JSON.parse(File.read("native_deps/manifests/macos.json")).dig("components", "mediaRuntime", "sourceRelease")')"
             media_archive="native_deps/media_runtime/dist/$media_release.tar.gz"
@@ -478,12 +520,46 @@ jobs:
             test "$media_sha" = "$expected_media_sha" || { echo "macOS media runtime archive SHA-256 mismatch" >&2; exit 1; }
             ruby native_deps/publish-release-asset.rb macos mediaRuntime package "$media_archive"
           fi
-          true
+      - name: Reuse unchanged macOS packages and symbols into current batch
+        if: ${{ steps.plan.outputs.any_reused == 'true' }}
+        env:
+          REUSE_IMAGEMAGICK: ${{ steps.plan.outputs.reuse_imagemagick }}
+          REUSE_RESVG: ${{ steps.plan.outputs.reuse_resvg }}
+          REUSE_OXIPNG: ${{ steps.plan.outputs.reuse_oxipng }}
+          REUSE_KTX: ${{ steps.plan.outputs.reuse_ktx }}
+          REUSE_ONNXRUNTIME: ${{ steps.plan.outputs.reuse_onnxruntime }}
+          REUSE_MEDIA_RUNTIME: ${{ steps.plan.outputs.reuse_mediaRuntime }}
+        run: |
+          if [ "$REUSE_IMAGEMAGICK" = "true" ]; then
+            ruby native_deps/reuse-release-asset.rb macos imagemagick package
+            ruby native_deps/reuse-release-asset.rb macos imagemagick symbols
+          fi
+          if [ "$REUSE_RESVG" = "true" ]; then
+            ruby native_deps/reuse-release-asset.rb macos resvg package
+            ruby native_deps/reuse-release-asset.rb macos resvg symbols
+          fi
+          if [ "$REUSE_OXIPNG" = "true" ]; then
+            ruby native_deps/reuse-release-asset.rb macos oxipng package
+            ruby native_deps/reuse-release-asset.rb macos oxipng symbols
+          fi
+          if [ "$REUSE_KTX" = "true" ]; then
+            ruby native_deps/reuse-release-asset.rb macos ktx package
+            ruby native_deps/reuse-release-asset.rb macos ktx symbols
+          fi
+          if [ "$REUSE_ONNXRUNTIME" = "true" ]; then
+            ruby native_deps/reuse-release-asset.rb macos onnxruntime package
+          fi
+          if [ "$REUSE_MEDIA_RUNTIME" = "true" ]; then
+            ruby native_deps/reuse-release-asset.rb macos mediaRuntime package
+            ruby native_deps/reuse-release-asset.rb macos mediaRuntime symbols
+          fi
+      - name: Generate macOS SBOM
+        run: ruby native_deps/generate-sbom.rb native_deps/manifests/macos.json native_deps/sbom-macos.json
       - name: Publish macOS SBOM
-        if: ${{ steps.plan.outputs.any_built == 'true' }}
         run: ruby native_deps/publish-release-asset.rb macos - metadata native_deps/sbom-macos.json
+      - name: Verify complete macOS batch release
+        run: ruby native_deps/verify-batch-release.rb macos "$NATIVE_DEPS_RELEASE_BATCH"
       - name: Commit the private package manifest
-        if: ${{ steps.plan.outputs.any_built == 'true' }}
         run: |
           git config user.name "xfilesuite-release-bot"
           git config user.email "release-bot@xfilesuite.com"
@@ -506,7 +582,6 @@ jobs:
             done
           fi
       - name: Mirror manifest to the private App source repository
-        if: ${{ steps.plan.outputs.any_built == 'true' }}
         run: |
           git clone "https://x-access-token:${SOURCE_WRITE_TOKEN}@github.com/XFileSuite/XFileSuiteSource.git" "$RUNNER_TEMP/XFileSuiteSource" --depth 1
           cp native_deps/manifests/macos.json "$RUNNER_TEMP/XFileSuiteSource/native_deps/manifests/macos.json"
@@ -525,7 +600,6 @@ jobs:
             done
           fi
       - name: Publish current manifest to the public repository
-        if: ${{ steps.plan.outputs.any_built == 'true' }}
         run: |
           gh repo clone XFileSuite/XFileSuite "$RUNNER_TEMP/XFileSuite" -- --depth 1
           git -C "$RUNNER_TEMP/XFileSuite" remote set-url origin "https://x-access-token:${SOURCE_WRITE_TOKEN}@github.com/XFileSuite/XFileSuite.git"
@@ -590,7 +664,6 @@ jobs:
           ruby native_deps/build-plan.rb windows "${{ inputs.component }}" "${{ inputs.force_rebuild }}" $env:GITHUB_OUTPUT
           if ($LASTEXITCODE -ne 0) { throw 'Failed to plan Windows build' }
       - name: Validate release credentials
-        if: ${{ steps.plan.outputs.any_built == 'true' }}
         shell: pwsh
         run: |
           if (-not $env:SOURCE_WRITE_TOKEN -or -not $env:NATIVE_DEPS_PACKAGES_WRITE_TOKEN) {
@@ -616,6 +689,7 @@ jobs:
           msystem: MINGW64
           path-type: inherit
           update: true
+          cache: true
           install: >-
             make git patch mingw-w64-x86_64-binutils mingw-w64-x86_64-gcc mingw-w64-x86_64-nasm
             mingw-w64-x86_64-cmake
@@ -636,13 +710,21 @@ jobs:
           path: .cache/ccache/windows
           key: windows-ccache-${{ hashFiles('native_deps/media_runtime/**', 'native_deps/imagemagick/**') }}
           restore-keys: windows-ccache-
+      - name: Cache Windows ImageMagick delegates
+        if: ${{ steps.plan.outputs.imagemagick == 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: native_deps/imagemagick/work-windows/delegate-prefix
+          key: windows-im-delegates-${{ hashFiles('native_deps/imagemagick/build-windows.sh', 'native_deps/vendor/libtiff/**') }}
+          restore-keys: windows-im-delegates-
       - name: Cache Windows source downloads
         if: ${{ steps.plan.outputs.any_built == 'true' }}
         uses: actions/cache@v4
         with:
           path: |
-            native_deps/media_runtime/work/ffmpeg/downloads
+            native_deps/media_runtime/work/ffmpeg/ffmpeg-*.tar.xz
             native_deps/media_runtime/work/mpv-*.tar.gz
+            native_deps/media_runtime/work/ANGLE.7z
             native_deps/media_runtime/work/mingw-w64-*.tar.zst
             native_deps/imagemagick/work-windows/downloads
             native_deps/ktx/work/downloads
@@ -657,6 +739,7 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
+            native_deps/oxipng/work/ffi-windows/target
           key: windows-cargo-${{ hashFiles('native_deps/oxipng/ffi/Cargo.lock', 'native_deps/manifests/macos.json') }}
           restore-keys: windows-cargo-
       - name: Build shared media runtime for Windows x64
@@ -865,20 +948,46 @@ jobs:
             ruby native_deps/publish-release-asset.rb windows onnxruntime package "native_deps/onnxruntime/dist-windows/onnxruntime-$($manifest.components.onnxruntime.version)-windows-x64.zip"
             if ($LASTEXITCODE -ne 0) { throw "Unable to publish the Windows runtime package" }
           }
+      - name: Reuse unchanged Windows packages into current batch
+        if: ${{ steps.plan.outputs.any_reused == 'true' }}
+        shell: pwsh
+        env:
+          REUSE_IMAGEMAGICK: ${{ steps.plan.outputs.reuse_imagemagick }}
+          REUSE_MEDIA_RUNTIME: ${{ steps.plan.outputs.reuse_mediaRuntime }}
+          REUSE_OXIPNG: ${{ steps.plan.outputs.reuse_oxipng }}
+          REUSE_RESVG: ${{ steps.plan.outputs.reuse_resvg }}
+          REUSE_KTX: ${{ steps.plan.outputs.reuse_ktx }}
+          REUSE_ONNXRUNTIME: ${{ steps.plan.outputs.reuse_onnxruntime }}
+        run: |
+          foreach ($pair in @(
+            @($env:REUSE_IMAGEMAGICK, 'imagemagick'),
+            @($env:REUSE_MEDIA_RUNTIME, 'mediaRuntime'),
+            @($env:REUSE_OXIPNG, 'oxipng'),
+            @($env:REUSE_RESVG, 'resvg'),
+            @($env:REUSE_KTX, 'ktx'),
+            @($env:REUSE_ONNXRUNTIME, 'onnxruntime')
+          )) {
+            if ($pair[0] -eq 'true') {
+              ruby native_deps/reuse-release-asset.rb windows $pair[1] package
+              if ($LASTEXITCODE -ne 0) { throw "Unable to reuse Windows $($pair[1]) package" }
+            }
+          }
       - name: Generate Windows SBOM
-        if: ${{ steps.plan.outputs.any_built == 'true' }}
         shell: pwsh
         run: |
           ruby native_deps/generate-sbom.rb native_deps/manifests/windows.json native_deps/sbom-windows.json
           if ($LASTEXITCODE -ne 0) { throw 'Unable to generate the Windows SBOM' }
       - name: Publish Windows SBOM
-        if: ${{ steps.plan.outputs.any_built == 'true' }}
         shell: pwsh
         run: |
           ruby native_deps/publish-release-asset.rb windows - metadata native_deps/sbom-windows.json
           if ($LASTEXITCODE -ne 0) { throw "Unable to publish the Windows SBOM" }
+      - name: Verify complete Windows batch release
+        shell: pwsh
+        run: |
+          ruby native_deps/verify-batch-release.rb windows $env:NATIVE_DEPS_RELEASE_BATCH
+          if ($LASTEXITCODE -ne 0) { throw 'Windows batch release verification failed' }
       - name: Commit and mirror the Windows manifest
-        if: ${{ steps.plan.outputs.any_built == 'true' }}
         shell: pwsh
         run: |
           git config user.name 'xfilesuite-release-bot'; git config user.email 'release-bot@xfilesuite.com'
@@ -954,17 +1063,21 @@ jobs:
 
   mark-complete-batch:
     needs: [prepare-batch, publish-ios, publish-macos, publish-windows]
-    if: ${{ inputs.platform == 'all' && inputs.component == 'all' }}
+    if: ${{ inputs.platform == 'all' }}
     runs-on: ubuntu-latest
     permissions: {}
     env:
       GH_TOKEN: ${{ secrets.XFILESUITE_SOURCE_WRITE_TOKEN }}
+      NATIVE_DEPS_PACKAGES_WRITE_TOKEN: ${{ secrets.XFILESUITE_SOURCE_WRITE_TOKEN }}
       RELEASE_BATCH: ${{ needs.prepare-batch.outputs.release-batch }}
     steps:
-      - name: Mark the complete dependency batch as latest
+      - uses: actions/checkout@v4
+        with:
+          repository: XFileSuite/XFileSuiteNativeDepsPackages
+          ref: main
+          fetch-depth: 1
+          token: ${{ secrets.XFILESUITE_SOURCE_WRITE_TOKEN }}
+      - name: Verify complete multi-platform batch and mark as latest
         run: |
-          if gh release view "deps-$RELEASE_BATCH" --repo XFileSuite/XFileSuiteNativeDepsPackages >/dev/null 2>&1; then
-            gh release edit "deps-$RELEASE_BATCH" --repo XFileSuite/XFileSuiteNativeDepsPackages --latest
-          else
-            echo "No new runtime assets were published in batch deps-$RELEASE_BATCH; keeping existing latest release."
-          fi
+          ruby native_deps/verify-batch-release.rb all "$RELEASE_BATCH"
+          gh release edit "deps-$RELEASE_BATCH" --repo XFileSuite/XFileSuiteNativeDepsPackages --latest
