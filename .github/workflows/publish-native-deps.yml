@@ -11,7 +11,7 @@ on:
       component:
         description: Component to rebuild (unchanged verified components are reused into the new batch)
         type: choice
-        options: [all, mediaRuntime, imagemagick, resvg, oxipng, ktx, onnxruntime, iosRuntime]
+        options: [all, mediaRuntime, imagemagick, resvg, oxipng, vtracer, ktx, onnxruntime, iosRuntime]
         default: all
       force_rebuild:
         description: Ignore recipeSha256 cache and rebuild selected components
@@ -114,7 +114,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             native_deps/ios/work/rust-target
-          key: ios-cargo-v2-${{ hashFiles('native_deps/oxipng/ffi/Cargo.lock', 'native_deps/ios/sources.lock.json') }}
+          key: ios-cargo-v2-${{ hashFiles('native_deps/oxipng/ffi/Cargo.lock', 'native_deps/vtracer/ffi/Cargo.lock', 'native_deps/ios/sources.lock.json') }}
           restore-keys: |
             ios-cargo-v2-
             ios-cargo-
@@ -251,7 +251,7 @@ jobs:
         env:
           RECIPE_ENV_FINGERPRINT: 'runner=macos-15;rust=stable;go=stable;meson=1.3.2'
         run: ruby native_deps/build-plan.rb macos "${{ inputs.component }}" "${{ inputs.force_rebuild }}" "$GITHUB_OUTPUT"
-      - name: Set up Rust for resvg / oxipng FFI
+      - name: Set up Rust for resvg / oxipng / VTracer FFI
         if: ${{ steps.plan.outputs.need_rust == 'true' }}
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -330,7 +330,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             native_deps/oxipng/work/ffi/target
-          key: macos-cargo-v2-${{ hashFiles('native_deps/oxipng/ffi/Cargo.lock', 'native_deps/resvg/build-macos.sh') }}
+            native_deps/vtracer/work/ffi/target
+          key: macos-cargo-v2-${{ hashFiles('native_deps/oxipng/ffi/Cargo.lock', 'native_deps/vtracer/ffi/Cargo.lock', 'native_deps/resvg/build-macos.sh') }}
           restore-keys: |
             macos-cargo-v2-
             macos-cargo-
@@ -356,6 +357,9 @@ jobs:
       - name: Build Oxipng
         if: ${{ steps.plan.outputs.oxipng == 'true' }}
         run: native_deps/oxipng/build-macos.sh > "$RUNNER_TEMP/native-build.log" 2>&1
+      - name: Build VTracer
+        if: ${{ steps.plan.outputs.vtracer == 'true' }}
+        run: native_deps/vtracer/build-macos.sh > "$RUNNER_TEMP/native-build.log" 2>&1
       - name: Build KTX
         if: ${{ steps.plan.outputs.ktx == 'true' }}
         env:
@@ -392,12 +396,14 @@ jobs:
           BUILD_IMAGEMAGICK: ${{ steps.plan.outputs.imagemagick }}
           BUILD_RESVG: ${{ steps.plan.outputs.resvg }}
           BUILD_OXIPNG: ${{ steps.plan.outputs.oxipng }}
+          BUILD_VTRACER: ${{ steps.plan.outputs.vtracer }}
           BUILD_KTX: ${{ steps.plan.outputs.ktx }}
           BUILD_ONNXRUNTIME: ${{ steps.plan.outputs.onnxruntime }}
           BUILD_MEDIA_RUNTIME: ${{ steps.plan.outputs.mediaRuntime }}
           RECIPE_IMAGEMAGICK: ${{ steps.plan.outputs.recipe_imagemagick }}
           RECIPE_RESVG: ${{ steps.plan.outputs.recipe_resvg }}
           RECIPE_OXIPNG: ${{ steps.plan.outputs.recipe_oxipng }}
+          RECIPE_VTRACER: ${{ steps.plan.outputs.recipe_vtracer }}
           RECIPE_KTX: ${{ steps.plan.outputs.recipe_ktx }}
           RECIPE_ONNXRUNTIME: ${{ steps.plan.outputs.recipe_onnxruntime }}
           RECIPE_MEDIA_RUNTIME: ${{ steps.plan.outputs.recipe_mediaRuntime }}
@@ -435,6 +441,15 @@ jobs:
               item["symbolsSha256"] = symbol_sha
               item["sourceRelease"] = "https://github.com/oxipng/oxipng/releases/tag/v#{item["version"]}"
               item["recipeSha256"] = ENV.fetch("RECIPE_OXIPNG")
+            end
+            if ENV["BUILD_VTRACER"] == "true"
+              item = data["components"]["vtracer"] = { "version" => "0.6.5", "releaseRevision" => 1, "architecture" => "universal" }
+              sha = `shasum -a 256 native_deps/vtracer/dist/vtracer-macos-universal.tar.gz`.split.first
+              item["bundleSha256"] = sha
+              symbol_sha = `shasum -a 256 native_deps/vtracer/dist/vtracer-macos-universal.symbols.tar.gz`.split.first
+              item["symbolsSha256"] = symbol_sha
+              item["sourceRelease"] = "https://crates.io/crates/vtracer/#{item["version"]}"
+              item["recipeSha256"] = ENV.fetch("RECIPE_VTRACER")
             end
             if ENV["BUILD_KTX"] == "true"
               item = data["components"]["ktx"] ||= {
@@ -514,6 +529,7 @@ jobs:
           BUILD_IMAGEMAGICK: ${{ steps.plan.outputs.imagemagick }}
           BUILD_RESVG: ${{ steps.plan.outputs.resvg }}
           BUILD_OXIPNG: ${{ steps.plan.outputs.oxipng }}
+          BUILD_VTRACER: ${{ steps.plan.outputs.vtracer }}
           BUILD_KTX: ${{ steps.plan.outputs.ktx }}
           BUILD_MEDIA_RUNTIME: ${{ steps.plan.outputs.mediaRuntime }}
         run: |
@@ -529,6 +545,9 @@ jobs:
           if [ "$BUILD_OXIPNG" = "true" ]; then
             publish_symbols oxipng native_deps/oxipng/dist/oxipng-macos-universal.symbols.tar.gz
           fi
+          if [ "$BUILD_VTRACER" = "true" ]; then
+            publish_symbols vtracer native_deps/vtracer/dist/vtracer-macos-universal.symbols.tar.gz
+          fi
           if [ "$BUILD_KTX" = "true" ]; then
             publish_symbols ktx native_deps/ktx/dist/ktx-macos-universal.symbols.tar.gz
           fi
@@ -541,6 +560,7 @@ jobs:
           BUILD_IMAGEMAGICK: ${{ steps.plan.outputs.imagemagick }}
           BUILD_RESVG: ${{ steps.plan.outputs.resvg }}
           BUILD_OXIPNG: ${{ steps.plan.outputs.oxipng }}
+          BUILD_VTRACER: ${{ steps.plan.outputs.vtracer }}
           BUILD_KTX: ${{ steps.plan.outputs.ktx }}
           BUILD_ONNXRUNTIME: ${{ steps.plan.outputs.onnxruntime }}
           BUILD_MEDIA_RUNTIME: ${{ steps.plan.outputs.mediaRuntime }}
@@ -553,6 +573,9 @@ jobs:
           fi
           if [ "$BUILD_OXIPNG" = "true" ]; then
             ruby native_deps/publish-release-asset.rb macos oxipng package native_deps/oxipng/dist/oxipng-macos-universal.tar.gz
+          fi
+          if [ "$BUILD_VTRACER" = "true" ]; then
+            ruby native_deps/publish-release-asset.rb macos vtracer package native_deps/vtracer/dist/vtracer-macos-universal.tar.gz
           fi
           if [ "$BUILD_KTX" = "true" ]; then
             ruby native_deps/publish-release-asset.rb macos ktx package native_deps/ktx/dist/ktx-macos-universal.tar.gz
@@ -575,6 +598,7 @@ jobs:
           REUSE_IMAGEMAGICK: ${{ steps.plan.outputs.reuse_imagemagick }}
           REUSE_RESVG: ${{ steps.plan.outputs.reuse_resvg }}
           REUSE_OXIPNG: ${{ steps.plan.outputs.reuse_oxipng }}
+          REUSE_VTRACER: ${{ steps.plan.outputs.reuse_vtracer }}
           REUSE_KTX: ${{ steps.plan.outputs.reuse_ktx }}
           REUSE_ONNXRUNTIME: ${{ steps.plan.outputs.reuse_onnxruntime }}
           REUSE_MEDIA_RUNTIME: ${{ steps.plan.outputs.reuse_mediaRuntime }}
@@ -590,6 +614,10 @@ jobs:
           if [ "$REUSE_OXIPNG" = "true" ]; then
             ruby native_deps/reuse-release-asset.rb macos oxipng package
             ruby native_deps/reuse-release-asset.rb macos oxipng symbols
+          fi
+          if [ "$REUSE_VTRACER" = "true" ]; then
+            ruby native_deps/reuse-release-asset.rb macos vtracer package
+            ruby native_deps/reuse-release-asset.rb macos vtracer symbols
           fi
           if [ "$REUSE_KTX" = "true" ]; then
             ruby native_deps/reuse-release-asset.rb macos ktx package
@@ -790,7 +818,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             native_deps/oxipng/work/ffi-windows/target
-          key: windows-cargo-v2-${{ hashFiles('native_deps/oxipng/ffi/Cargo.lock', 'native_deps/resvg/build-windows.ps1') }}
+            native_deps/vtracer/work/ffi-windows/target
+          key: windows-cargo-v2-${{ hashFiles('native_deps/oxipng/ffi/Cargo.lock', 'native_deps/vtracer/ffi/Cargo.lock', 'native_deps/resvg/build-windows.ps1') }}
           restore-keys: |
             windows-cargo-v2-
             windows-cargo-
@@ -814,7 +843,7 @@ jobs:
           CCACHE_MAXSIZE: 2G
           CCACHE_SLOPPINESS: time_macros
         run: native_deps/imagemagick/build-windows.sh > "$RUNNER_TEMP/native-build.log" 2>&1
-      - name: Set up Rust for Oxipng FFI (Windows)
+      - name: Set up Rust for Oxipng / VTracer FFI (Windows)
         if: ${{ steps.plan.outputs.need_rust == 'true' }}
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -823,6 +852,10 @@ jobs:
         if: ${{ steps.plan.outputs.oxipng == 'true' }}
         shell: pwsh
         run: native_deps/oxipng/build-windows.ps1 *> "$env:RUNNER_TEMP/native-build.log"
+      - name: Build VTracer for Windows x64
+        if: ${{ steps.plan.outputs.vtracer == 'true' }}
+        shell: pwsh
+        run: native_deps/vtracer/build-windows.ps1 *> "$env:RUNNER_TEMP/native-build.log"
       - name: Build resvg for Windows x64
         if: ${{ steps.plan.outputs.resvg == 'true' }}
         shell: pwsh
@@ -862,12 +895,14 @@ jobs:
           BUILD_IMAGEMAGICK: ${{ steps.plan.outputs.imagemagick }}
           BUILD_MEDIA_RUNTIME: ${{ steps.plan.outputs.mediaRuntime }}
           BUILD_OXIPNG: ${{ steps.plan.outputs.oxipng }}
+          BUILD_VTRACER: ${{ steps.plan.outputs.vtracer }}
           BUILD_RESVG: ${{ steps.plan.outputs.resvg }}
           BUILD_KTX: ${{ steps.plan.outputs.ktx }}
           BUILD_ONNXRUNTIME: ${{ steps.plan.outputs.onnxruntime }}
           RECIPE_IMAGEMAGICK: ${{ steps.plan.outputs.recipe_imagemagick }}
           RECIPE_MEDIA_RUNTIME: ${{ steps.plan.outputs.recipe_mediaRuntime }}
           RECIPE_OXIPNG: ${{ steps.plan.outputs.recipe_oxipng }}
+          RECIPE_VTRACER: ${{ steps.plan.outputs.recipe_vtracer }}
           RECIPE_RESVG: ${{ steps.plan.outputs.recipe_resvg }}
           RECIPE_KTX: ${{ steps.plan.outputs.recipe_ktx }}
           RECIPE_ONNXRUNTIME: ${{ steps.plan.outputs.recipe_onnxruntime }}
@@ -896,6 +931,18 @@ jobs:
             $item.bundleSha256 = $sha
             $item.sourceRelease = "https://github.com/oxipng/oxipng/releases/tag/v$($item.version)"
             $item | Add-Member -Force -NotePropertyName recipeSha256 -NotePropertyValue $env:RECIPE_OXIPNG
+          }
+          if ($env:BUILD_VTRACER -eq 'true') {
+            $version = '0.6.5'
+            $archive = "native_deps/vtracer/dist-windows/vtracer-$version-windows-x64.zip"
+            $data.components | Add-Member -Force -NotePropertyName vtracer -NotePropertyValue ([PSCustomObject]@{
+              version = $version
+              releaseRevision = 1
+              architecture = 'x64'
+              bundleSha256 = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+              sourceRelease = "https://crates.io/crates/vtracer/$version"
+              recipeSha256 = $env:RECIPE_VTRACER
+            })
           }
           if ($env:BUILD_RESVG -eq 'true') {
             $resvgSha = (Get-FileHash -Algorithm SHA256 'native_deps/resvg/dist-windows/resvg-windows-x64.zip').Hash.ToLowerInvariant()
@@ -976,6 +1023,7 @@ jobs:
           BUILD_IMAGEMAGICK: ${{ steps.plan.outputs.imagemagick }}
           BUILD_MEDIA_RUNTIME: ${{ steps.plan.outputs.mediaRuntime }}
           BUILD_OXIPNG: ${{ steps.plan.outputs.oxipng }}
+          BUILD_VTRACER: ${{ steps.plan.outputs.vtracer }}
           BUILD_RESVG: ${{ steps.plan.outputs.resvg }}
           BUILD_KTX: ${{ steps.plan.outputs.ktx }}
           BUILD_ONNXRUNTIME: ${{ steps.plan.outputs.onnxruntime }}
@@ -992,6 +1040,10 @@ jobs:
           }
           if ($env:BUILD_OXIPNG -eq 'true') {
             ruby native_deps/publish-release-asset.rb windows oxipng package "native_deps/oxipng/dist-windows/oxipng-$($manifest.components.oxipng.version)-windows-x64.zip"
+            if ($LASTEXITCODE -ne 0) { throw "Unable to publish the Windows runtime package" }
+          }
+          if ($env:BUILD_VTRACER -eq 'true') {
+            ruby native_deps/publish-release-asset.rb windows vtracer package "native_deps/vtracer/dist-windows/vtracer-$($manifest.components.vtracer.version)-windows-x64.zip"
             if ($LASTEXITCODE -ne 0) { throw "Unable to publish the Windows runtime package" }
           }
           if ($env:BUILD_RESVG -eq 'true') {
@@ -1013,6 +1065,7 @@ jobs:
           REUSE_IMAGEMAGICK: ${{ steps.plan.outputs.reuse_imagemagick }}
           REUSE_MEDIA_RUNTIME: ${{ steps.plan.outputs.reuse_mediaRuntime }}
           REUSE_OXIPNG: ${{ steps.plan.outputs.reuse_oxipng }}
+          REUSE_VTRACER: ${{ steps.plan.outputs.reuse_vtracer }}
           REUSE_RESVG: ${{ steps.plan.outputs.reuse_resvg }}
           REUSE_KTX: ${{ steps.plan.outputs.reuse_ktx }}
           REUSE_ONNXRUNTIME: ${{ steps.plan.outputs.reuse_onnxruntime }}
@@ -1021,6 +1074,7 @@ jobs:
             @($env:REUSE_IMAGEMAGICK, 'imagemagick'),
             @($env:REUSE_MEDIA_RUNTIME, 'mediaRuntime'),
             @($env:REUSE_OXIPNG, 'oxipng'),
+            @($env:REUSE_VTRACER, 'vtracer'),
             @($env:REUSE_RESVG, 'resvg'),
             @($env:REUSE_KTX, 'ktx'),
             @($env:REUSE_ONNXRUNTIME, 'onnxruntime')

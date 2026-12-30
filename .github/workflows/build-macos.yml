@@ -83,7 +83,7 @@ jobs:
           test -n "$APP_PATH"
           LICENSE_DIR="$APP_PATH/Contents/Resources/ThirdPartyLicenses"
           test -d "$LICENSE_DIR"
-          for file in NOTICE.md sbom-macos.json FlutterDart/README.md ImageMagick/IMAGEMAGICK-LICENSE.txt ImageMagick/LIBRAW-LICENSE.LGPL Oxipng/OXIPNG-LICENSE.txt MediaRuntime/NOTICE.md MediaRuntime/FFmpeg-LGPL-2.1.txt MediaRuntime/mpv-Copyright.txt; do
+          for file in NOTICE.md sbom-macos.json FlutterDart/README.md ImageMagick/IMAGEMAGICK-LICENSE.txt ImageMagick/LIBRAW-LICENSE.LGPL Oxipng/OXIPNG-LICENSE.txt VTracer/VTRACER-LICENSE.txt MediaRuntime/NOTICE.md MediaRuntime/FFmpeg-LGPL-2.1.txt MediaRuntime/mpv-Copyright.txt; do
             test -s "$LICENSE_DIR/$file"
           done
       - name: Rename app bundle
